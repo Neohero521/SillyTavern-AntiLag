@@ -1,5 +1,5 @@
 /**
- * AntiLag 流畅优化 v1.9.0 —— SillyTavern 扩展
+ * AntiLag 流畅优化 v1.10.0 —— SillyTavern 扩展
  *
  * 设计原则：
  * 1) 默认「轻度」模式视觉零改动，只做不改变观感的减负；
@@ -10,7 +10,7 @@
  */
 
 const MODULE_NAME = 'antilag';
-const VERSION = '1.9.0';
+const VERSION = '1.10.0';
 
 /** 三档预设（只描述开关，不包含阈值） */
 const PRESETS = {
@@ -197,6 +197,8 @@ const state = {
     codeHydrateRaf: 0,
     codeHydrateTimer: 0,
     codeSweepTimer: 0,
+    codeSweepTries: 0,
+    codeHasViews: false,
     codeIO: null,
     codeInsertObserver: null,
     codeInsertTarget: null,
@@ -1169,6 +1171,7 @@ function cleanupCodeView(pre) {
 }
 
 function hydrateCodeViews() {
+    if (!state.codeHasViews) return;
     const chat = chatEl();
     if (chat) ensureCodeInsertObserver(chat);
     const io = ensureCodeObserver();
@@ -1239,6 +1242,8 @@ function ensureCodeObserver() {
 
 function scheduleCodeHydration() {
     if (state.codeHydrateRaf) return;
+    // 有虚拟代码块才启动兜底重试；补水成功后 retry 会自己停表。
+    if (state.codeHasViews && !state.codeSweepTimer) startCodeSweep();
     state.codeHydrateRaf = requestAnimationFrame(() => {
         state.codeHydrateRaf = 0;
         hydrateCodeViews();
@@ -1256,12 +1261,14 @@ function scheduleCodeHydrationFallback() {
 
 /** 最后一道保险：每秒扫一次仍停在“代码加载中”的块，直接强制补水；不依赖任何 ST 事件 */
 function retryStuckCodeBlocks() {
-    if (!state.s || !isOn() || !state.s.codeDefer) return;
+    if (!state.codeHasViews || !state.s || !isOn() || !state.s.codeDefer) return 0;
+    let stuck = 0;
     document.querySelectorAll('.al-code-full').forEach((block) => {
         const pre = block.querySelector && block.querySelector('.al-code-view');
         if (!pre) return;
         if (pre.__alCodeState && pre.querySelector('.al-code-line')) return;
         if (!pre.textContent.includes('代码加载中')) return;
+        stuck++;
         delete block.dataset.alCodeReady;
         delete pre.dataset.alCodeHydrated;
         try {
@@ -1271,11 +1278,17 @@ function retryStuckCodeBlocks() {
             pre.textContent = '代码渲染失败，请刷新聊天';
         }
     });
+    return stuck;
 }
 
 function startCodeSweep() {
-    if (state.codeSweepTimer || !state.s || !isOn() || !state.s.codeDefer) return;
-    state.codeSweepTimer = setInterval(retryStuckCodeBlocks, 1000);
+    if (state.codeSweepTimer || !state.codeHasViews || !state.s || !isOn() || !state.s.codeDefer) return;
+    state.codeSweepTries = 0;
+    state.codeSweepTimer = setInterval(() => {
+        state.codeSweepTries++;
+        // 已经不卡在 loading 就立刻停表；不再让整个酒馆每秒扫一遍超大 DOM。
+        if (retryStuckCodeBlocks() === 0) stopCodeSweep();
+    }, 1000);
 }
 
 function stopCodeSweep() {
@@ -1285,6 +1298,8 @@ function stopCodeSweep() {
 }
 
 function cleanupCodeViews() {
+    state.codeHasViews = false;
+    state.codeSweepTries = 0;
     for (const pre of state.codeViewHandlers.keys()) cleanupCodeView(pre);
     state.codeViewHandlers.clear();
     document.querySelectorAll('.al-code-full').forEach((block) => {
@@ -1371,6 +1386,11 @@ function encodeHugeCodeFences(mes, context) {
     const totalThreshold = Number(state.s.codeDeferTotalChars) || 0;
     const mesId = context && Number.isFinite(Number(context.messageId)) ? Number(context.messageId) : 'x';
 
+    // 算法层早退：短消息不可能触发阈值；没有围栏标记就不必启动全局正则。
+    // 这一步不改变任何输出，只避免每条普通消息都跑一遍 2M 级 matchAll。
+    if (mes.length < threshold && (totalThreshold <= 0 || mes.length < totalThreshold)) return mes;
+    if (mes.indexOf('```') === -1 && mes.indexOf('~~~') === -1) return mes;
+
     // 同一消息重新渲染时，旧代码记录已经没有 DOM 引用了，及时释放
     pruneCodeMessage(mesId);
     const keys = [];
@@ -1420,13 +1440,16 @@ function replaceCodeTokens(html) {
     state.codePending = null;
     if (!pending || !pending.tokens.size) return html;
     let out = html;
+    let hasVirtual = false;
     for (const [token, rec] of pending.tokens) {
         const block = rec.frontend ? buildFrontendCodeBlock(rec) : buildFullCodeBlock(rec);
         if (rec.frontend) state.codeBlocks.delete(rec.key); // 前端已还原成原生代码，不再需要内存记录
+        else hasVirtual = true;
         // Showdown 通常把独立 token 包成 <p>token</p>；用函数替换避免代码里的 $& 被当成替换模式
         out = out.replace(new RegExp(`<p>\\s*${token}\\s*</p>`, 'g'), () => block);
         out = out.split(token).join(block);
     }
+    if (hasVirtual) state.codeHasViews = true;
     // 这一钩子返回后 ST 才把 HTML 写进 .mes_text；下一帧再补水，确保空壳已经在 DOM 里
     scheduleCodeHydration();
     scheduleCodeHydrationFallback();
@@ -1506,6 +1529,7 @@ function convertRenderedHugeCode() {
         if (!pres.length) return;
         let total = 0;
         for (const pre of pres) {
+            if (pre.dataset.alCodeChecked === '1') continue;
             const raw = pre.querySelector('code')?.textContent || '';
             if (!isFrontendCode(raw)) total += raw.length;
         }
@@ -1514,8 +1538,11 @@ function convertRenderedHugeCode() {
         const mesId = mes && mes.dataset.mesid ? mes.dataset.mesid : 'x';
         let keys = null;
         for (const pre of pres) {
+            if (pre.dataset.alCodeChecked === '1') continue;
             const code = pre.querySelector('code');
+            if (!code) continue;
             const raw = code.textContent || '';
+            pre.dataset.alCodeChecked = '1';
             if (isFrontendCode(raw)) continue;
             if (!convertAll && raw.length < threshold) continue;
             state.codeSeq++;
@@ -1523,6 +1550,7 @@ function convertRenderedHugeCode() {
             const langMatch = String(code.className || '').match(/language-([\w+#.-]+)/);
             const rec = { key, code: raw, lang: codeLang(langMatch ? langMatch[1] : 'code'), chars: raw.length };
             state.codeBlocks.set(key, rec);
+            state.codeHasViews = true;
             if (!keys) {
                 keys = state.codeMesKeys.get(String(mesId));
                 if (!keys) {
@@ -1556,6 +1584,7 @@ function restoreDeferredCode() {
     state.codeBlocks.clear();
     state.codeMesKeys.clear();
     state.codePending = null;
+    state.codeHasViews = false;
     cleanupCodeViews();
 }
 
@@ -1646,11 +1675,12 @@ function unbindCharacterTokenGuard() {
 function syncCodeDefer() {
     if (state.s && isOn() && state.s.codeDefer) {
         bindCodeDeferEvents();
-        startCodeSweep();
         if (!state.codeScanDone && !isEditing()) {
             state.codeScanDone = true;
             withChatScroll(() => convertRenderedHugeCode());
         }
+        // 先转换，再按 codeHasViews 决定是否启动兜底；没有虚拟块就不留定时器。
+        startCodeSweep();
     } else {
         stopCodeSweep();
         withChatScroll(() => restoreDeferredCode());
