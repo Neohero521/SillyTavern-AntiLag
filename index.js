@@ -1,5 +1,5 @@
 /**
- * AntiLag 流畅优化 v1.12.0 —— SillyTavern 扩展
+ * AntiLag 流畅优化 v1.13.0 —— SillyTavern 扩展
  *
  * 设计原则：
  * 1) 默认「轻度」模式视觉零改动，只做不改变观感的减负；
@@ -10,22 +10,22 @@
  */
 
 const MODULE_NAME = 'antilag';
-const VERSION = '1.12.0';
+const VERSION = '1.13.0';
 
 /** 三档预设（只描述开关，不包含阈值） */
 const PRESETS = {
     lite: {
-        virtualize: true, lazyImg: true, genLite: true, willChange: true, lazyFrame: false,
+        virtualize: true, lazyImg: true, genLite: true, willChange: true, lazyFrame: false, htmlPassthrough: true,
         killBlur: false, killBgAnim: false, killShadow: false, killTransitions: false,
         containChat: false, trimHistory: false, clipLong: false, smoothStreamSkip: false,
     },
     standard: {
-        virtualize: true, lazyImg: true, genLite: true, willChange: true, lazyFrame: false,
+        virtualize: true, lazyImg: true, genLite: true, willChange: true, lazyFrame: false, htmlPassthrough: true,
         killBlur: true, killBgAnim: true, killShadow: false, killTransitions: false,
         containChat: false, trimHistory: false, clipLong: false, smoothStreamSkip: true,
     },
     turbo: {
-        virtualize: true, lazyImg: true, genLite: true, willChange: true, lazyFrame: false,
+        virtualize: true, lazyImg: true, genLite: true, willChange: true, lazyFrame: false, htmlPassthrough: true,
         killBlur: true, killBgAnim: true, killShadow: true, killTransitions: true,
         containChat: true, trimHistory: true, clipLong: false, smoothStreamSkip: true,
     },
@@ -49,6 +49,7 @@ const DEFAULTS = {
     genLite: true,
     lazyImg: true,
     lazyFrame: false,
+    htmlPassthrough: true,
     willChange: true,
 
     killBlur: false,
@@ -100,6 +101,7 @@ const TOGGLES = [
     ['al-genlite', 'genLite'],
     ['al-virtualize', 'virtualize'],
     ['al-lazy', 'lazyImg'],
+    ['al-htmlpass', 'htmlPassthrough'],
     ['al-fadeskip', 'streamFadeSkip'],
     ['al-smoothskip', 'smoothStreamSkip'],
     ['al-willchange', 'willChange'],
@@ -348,6 +350,7 @@ function jsrRenderSettings() {
  * 生成结束会换回原生 <pre><code>，再通知酒馆助手重渲染该楼层。 */
 function shouldStreamFrontVirtual() {
     if (!state.generating) return false;
+    if (state.s && state.s.htmlPassthrough) return false;
     const r = jsrRenderSettings();
     if (!r || r.enabled === false) return false;
     return r.allow_streaming !== true;
@@ -1453,6 +1456,33 @@ function clearFrontHandoff() {
     state.frontHandoffTimers.clear();
 }
 
+/** 把已经存在的“流式前端可视行”立即换回原生代码块；用于切回前端直通时，不整页 printMessages */
+function restoreFrontendBlocks() {
+    const ids = [];
+    for (const rec of Array.from(state.codeBlocks.values())) {
+        if (!rec.frontend) continue;
+        let hit = false;
+        document.querySelectorAll(`#chat .al-code-full[data-al-code="${rec.key}"]`).forEach((block) => {
+            const mes = block.closest('.mes');
+            const mesId = mes && mes.getAttribute('mesid');
+            block.replaceWith(frontendCodeElement(rec));
+            hit = true;
+            if (mesId !== null) ids.push(Number(mesId));
+        });
+        if (hit) {
+            state.codeBlocks.delete(rec.key);
+            if (rec.streamKey) {
+                const id = String(rec.streamKey).split(':')[0];
+                state.frontVirtualMes.delete(id);
+                state.codeMesKeys.delete(id);
+            }
+        }
+    }
+    if (!document.querySelector('#chat .al-code-full')) state.codeHasViews = false;
+    state.frontEscCache = null;
+    ids.filter((id) => Number.isFinite(id)).forEach((id) => notifyJsrRenderer(id));
+}
+
 /** 生成结束：把流式期间的前端代码可视行换回原生 <pre><code>，再通知酒馆助手重渲染 */
 function finishStreamingFrontend() {
     if (!state.frontVirtualMes || state.frontVirtualMes.size === 0) return;
@@ -1500,6 +1530,14 @@ function encodeHugeCodeFences(mes, context) {
     // 这一步不改变任何输出，只避免每条普通消息都跑一遍 2M 级 matchAll。
     if (mes.length < threshold && (totalThreshold <= 0 || mes.length < totalThreshold)) return mes;
     if (mes.indexOf('```') === -1 && mes.indexOf('~~~') === -1) return mes;
+
+    // 前端界面直通：含 <html>/<head>/<body> 的消息完全交给 ST + 酒馆助手，
+    // AntiLag 不切 token、不做可视行、不改 iframe，保证“永远是原生代码块 → iframe”的路径。
+    if (state.s.htmlPassthrough
+        && (mes.includes('html>') || mes.includes('<head>') || mes.includes('<body'))) {
+        pruneCodeMessage(mesId);
+        return mes;
+    }
 
     // 同一消息重新渲染时，旧代码记录已经没有 DOM 引用了，及时释放
     pruneCodeMessage(mesId);
@@ -2129,6 +2167,7 @@ function buildPanel() {
                 ${rowToggle('al-fadeskip', '生成时临时关闭流式淡入', 'ST 的淡入每个 tick 都要整条消息重新分词 + morphdom；长消息时关掉可明显减负（生成结束自动还原）', 'streamFadeSkip')}
                 ${rowToggle('al-smoothskip', '生成时临时关闭平滑流式', 'ST 1.19 的平滑流式会在每个流式分片之间 await 人工延迟，标点更久；关掉只影响生成时的吐字节奏，结束自动还原', 'smoothStreamSkip')}
                 ${rowToggle('al-lazy', '图片懒加载', '聊天内图片改为 lazy + async 解码', 'lazyImg')}
+                ${rowToggle('al-htmlpass', '前端界面直通（推荐）', '含 <html>/<head>/<body> 的代码块完全交给 ST + 酒馆助手；AntiLag 不切 token、不做可视行、不改 iframe。关掉才会启用流式大前端加速，但可能出现“代码加载中”', 'htmlPassthrough')}
                 ${rowToggle('al-willchange', '清理 will-change', '回收被主题滥用的 GPU 图层，降低移动端内存压力', 'willChange')}
                 ${rowToggle('al-scrollblur', '滚动时临时关模糊', '滚动时每帧都要重新采样背景，低配机收益最大；停手 160ms 自动恢复（会有一瞬视觉跳变）', 'scrollBlur')}
                 ${rowToggle('al-killblur', '关闭毛玻璃 / 滤镜', 'backdrop-filter 是掉帧第一大户；ST「快速 UI」开着时 Chrome 系已全局去掉，Safari 的 -webkit- 前缀仍可能需要本项', 'killBlur')}
@@ -2216,6 +2255,10 @@ function bindPanel() {
             if (key === 'codeDefer') {
                 state.codeScanDone = false;
                 if (input.checked) queueCodeRerender();
+            }
+            if (key === 'htmlPassthrough') {
+                state.codeScanDone = false;
+                if (input.checked) restoreFrontendBlocks();
             }
         });
     });
@@ -2449,6 +2492,7 @@ function collectDiagnostics() {
         iframeCount, iframeLastMs: state.iframeLastMs, iframeMaxMs: state.iframeMaxMs,
         iframePending: state.iframeStarts ? state.iframeStarts.size : 0,
         jsrOn, jsrStreaming: Boolean(jsrRender && jsrRender.allow_streaming),
+        htmlPassthrough: Boolean(state.s && state.s.htmlPassthrough),
         codeCount, codeChars,
         nativeTrunc, stStreamFps, smoothStreaming, reducedMotion, autoFix, input,
         loadMs: state.chatLoadMs, loadCount: state.chatLoadCount, tps: state.tps,
@@ -2489,6 +2533,7 @@ function renderDiagnostics() {
             : (d.jsrOn ? '酒馆助手已开，当前无界面' : '无'),
             d.iframeMaxMs > 2000 ? 'bad' : (d.iframePending > 0 ? 'warn' : 'ok')],
         ['前端接管补发', state.frontHandoffTimers.size ? `等待 ${state.frontHandoffTimers.size} 个` : (state.frontHandoffRetries ? `已补发 ${state.frontHandoffRetries} 次` : '无'), state.frontHandoffTimers.size ? 'warn' : 'ok'],
+        ['前端直通', d.htmlPassthrough ? '开（AntiLag 不碰前端代码）' : '关（会接管流式代码块）', d.htmlPassthrough ? 'ok' : 'warn'],
         ['ST 逐条 token 计数', d.tokenCounter ? '开（生成/滑动时分词）' : '关', (d.tokenCounter && (d.chatLen || 0) > 200) ? 'warn' : 'ok'],
         ['输入延迟 10s', d.input.max ? `最大 ${Math.round(d.input.max)}ms` : '无慢事件', d.input.max > 200 ? 'bad' : (d.input.max > 100 ? 'warn' : 'ok')],
         ['DOM 节点', String(d.nodes), d.nodes > 4000 ? 'warn' : 'ok'],
@@ -2526,6 +2571,7 @@ function renderDiagnostics() {
     if (d.codeChars > 20000 && s.codeDefer && s.codeDeferChars > 8000) tips.push('代码量很大：可把「单块直出阈值」降到 3000–5000，让更多代码走完整直出');
     if (d.iframeMaxMs > 2000) tips.push(`最近一个前端 iframe 首帧 ${Math.round(d.iframeMaxMs)}ms：多为角色卡里大量内联 style 触发了酒馆助手的平方级正则，或 iframe 正在等 CDN 脚本；不是 AntiLag 在拦渲染`);
     if (d.jsrOn && d.jsrStreaming) tips.push('酒馆助手「允许流式渲染」已开：每个 token 都会重建 iframe，超大前端会明显卡；建议在酒馆助手渲染设置里关掉');
+    if (!d.htmlPassthrough) tips.push('前端直通已关：AntiLag 会接管含 <html>/<head>/<body> 的代码块。若看到“代码加载中/不渲染”，打开「前端界面直通」，让 ST 与酒馆助手走原生链路');
     if (fps && fps < s.fpsThreshold) tips.push('当前帧率偏低，可先切「均衡」，仍卡再切「极速」');
     if (lt.max > s.longTaskMs) tips.push(`存在 ${Math.round(lt.max)}ms 主线程长任务，多为大聊天渲染或重扩展造成`);
     if (state.lastGenLt > 3) tips.push('生成期间长任务偏多：多为长消息流式重绘，可开「生成时轻量渲染」');
@@ -2582,6 +2628,7 @@ function recommendedPlan() {
         genLite: true,
         lazyImg: true,
         codeDefer: true,
+        htmlPassthrough: true,
         streamFadeSkip: true,
         smoothStreamSkip: true,
         charTokenSkip: true,
@@ -2601,6 +2648,7 @@ function applyRecommended() {
     if (!state.s) return;
     const plan = recommendedPlan();
     const previousNativeLimit = Number(state.s.nativeLimit) || 0;
+    const previousHtmlPassthrough = Boolean(state.s.htmlPassthrough);
     const changed = [];
     for (const [key, value] of Object.entries(plan.rec)) {
         if (state.s[key] !== value) {
@@ -2614,6 +2662,7 @@ function applyRecommended() {
     state.highStreak = 0;
     save();
     applyAll();
+    if (plan.rec.htmlPassthrough && !previousHtmlPassthrough) restoreFrontendBlocks();
     // 只有原生分页真的变了才重绘；酒馆助手在场时避免无意义地重建全部 iframe
     if (state.s.nativeLimit && state.s.nativeLimit !== previousNativeLimit) rerenderChatSoon();
     syncPanel();
