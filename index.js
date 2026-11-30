@@ -222,6 +222,7 @@ const state = {
     imgTotal: -1,
     hljsPatch: null,
     hljsTimer: 0,
+    hljsTries: 0,
     hljsHits: 0,
     hljsMisses: 0,
     htmlFrames: -1,
@@ -2938,6 +2939,7 @@ function disableBoost() {
  * 不再让 highlight.js 重新分词、生成几万个 span。不改变任何显示。 */
 function removeHljsCache() {
     if (state.hljsTimer) { clearTimeout(state.hljsTimer); state.hljsTimer = 0; }
+    state.hljsTries = 0;
     if (state.hljsPatch && window.hljs && typeof window.hljs.highlightElement === 'function') {
         // 只有当前仍是 AntiLag 的包装才还原；若别的扩展在我们之后又包了一层，不要覆盖它
         if (window.hljs.highlightElement === state.hljsPatch.patched) {
@@ -2951,11 +2953,13 @@ function installHljsCache() {
     if (state.disposed) return;
     const h = window.hljs;
     if (!h || typeof h.highlightElement !== 'function') {
-        if (!state.hljsTimer) {
+        // lib.js 还没加载时最多等 10 秒，避免在异常环境里留下永久 1s 定时器
+        if (state.hljsTries++ < 10 && !state.hljsTimer) {
             state.hljsTimer = setTimeout(() => { state.hljsTimer = 0; installHljsCache(); }, 1000);
         }
         return;
     }
+    state.hljsTries = 0;
     if (h.highlightElement.__alHljs) return;
     const orig = h.highlightElement;
     const cache = new Map();
