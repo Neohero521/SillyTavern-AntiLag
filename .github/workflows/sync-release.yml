@@ -1,4 +1,4 @@
-name: sync-release
+name: sync-release-v13
 on:
   push:
     paths:
