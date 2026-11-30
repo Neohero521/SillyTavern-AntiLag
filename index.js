@@ -1,5 +1,5 @@
 /**
- * AntiLag 流畅优化 v1.11.0 —— SillyTavern 扩展
+ * AntiLag 流畅优化 v1.12.0 —— SillyTavern 扩展
  *
  * 设计原则：
  * 1) 默认「轻度」模式视觉零改动，只做不改变观感的减负；
@@ -10,7 +10,7 @@
  */
 
 const MODULE_NAME = 'antilag';
-const VERSION = '1.11.0';
+const VERSION = '1.12.0';
 
 /** 三档预设（只描述开关，不包含阈值） */
 const PRESETS = {
@@ -217,6 +217,8 @@ const state = {
     iframeStarts: new Map(),
     iframeLastMs: 0,
     iframeMaxMs: 0,
+    frontHandoffTimers: new Set(),
+    frontHandoffRetries: 0,
 };
 
 /* ------------------------------------------------------------------ */
@@ -1425,9 +1427,36 @@ function frontendCodeElement(rec) {
     return holder.firstElementChild;
 }
 
+/** 通知酒馆助手重渲染某楼层；延迟到 ST 自己的 CHARACTER_MESSAGE_RENDERED 之后，
+ * 并检查 iframe 是否已经出现，避免同一条消息被重建两次。 */
+function notifyJsrRenderer(mesId, attempt = 0) {
+    const id = Number(mesId);
+    if (!Number.isFinite(id)) return;
+    const mes = document.querySelector(`#chat .mes[mesid="${id}"]`);
+    if (!mes) return;
+    // 酒馆助手已经接管：不用再催，催了反而会重建 iframe
+    if (mes.querySelector('iframe')) return;
+    const es = state.eventSource || (ctx() && ctx().eventSource);
+    if (!es || typeof es.emit !== 'function') return;
+    try { es.emit('TH_REQUEST_RENDER_MESSAGE', id); } catch (err) { /* 忽略 */ }
+    if (attempt >= 2) return;
+    state.frontHandoffRetries++;
+    const timer = setTimeout(() => {
+        state.frontHandoffTimers.delete(timer);
+        notifyJsrRenderer(id, attempt + 1);
+    }, attempt === 0 ? 600 : 1200);
+    state.frontHandoffTimers.add(timer);
+}
+
+function clearFrontHandoff() {
+    state.frontHandoffTimers.forEach((timer) => clearTimeout(timer));
+    state.frontHandoffTimers.clear();
+}
+
 /** 生成结束：把流式期间的前端代码可视行换回原生 <pre><code>，再通知酒馆助手重渲染 */
 function finishStreamingFrontend() {
     if (!state.frontVirtualMes || state.frontVirtualMes.size === 0) return;
+    clearFrontHandoff();
     const messageIds = [];
     for (const [mesId, keys] of state.frontVirtualMes) {
         const recs = [];
@@ -1442,17 +1471,21 @@ function finishStreamingFrontend() {
             state.codeBlocks.delete(key);
         }
         state.frontVirtualMes.delete(mesId);
+        state.codeMesKeys.delete(String(mesId));
         if (recs.length) messageIds.push(Number(mesId));
     }
     if (!document.querySelector('#chat .al-code-full')) state.codeHasViews = false;
     state.frontEscCache = null;
     scheduleCodeHydration();
-    const es = state.eventSource || (ctx() && ctx().eventSource);
-    if (es && typeof es.emit === 'function') {
-        messageIds.filter((id) => Number.isFinite(id)).forEach((id) => {
-            try { es.emit('TH_REQUEST_RENDER_MESSAGE', id); } catch (err) { /* 忽略 */ }
-        });
-    }
+    // 等 ST 本轮的 CHARACTER_MESSAGE_RENDERED 先走完；如果酒馆助手已经渲染出 iframe，
+    // notifyJsrRenderer 会直接跳过，不会重复重建。80ms 后再检查一次仍未接管才补发。
+    messageIds.filter((id) => Number.isFinite(id)).forEach((id) => {
+        const timer = setTimeout(() => {
+            state.frontHandoffTimers.delete(timer);
+            notifyJsrRenderer(id);
+        }, 80);
+        state.frontHandoffTimers.add(timer);
+    });
 }
 
 /** 把一段消息 markdown 里的超大围栏代码换成 token；token 在 AFTER_MARKDOWN 再换成完整直出块 */
@@ -1674,6 +1707,7 @@ function restoreDeferredCode() {
     state.codeHasViews = false;
     state.frontVirtualMes.clear();
     state.frontEscCache = null;
+    clearFrontHandoff();
     cleanupCodeViews();
 }
 
@@ -2454,6 +2488,7 @@ function renderDiagnostics() {
             ? `${d.iframeCount} 个${d.iframeMaxMs ? ` / 最慢 ${Math.round(d.iframeMaxMs)}ms` : ''}`
             : (d.jsrOn ? '酒馆助手已开，当前无界面' : '无'),
             d.iframeMaxMs > 2000 ? 'bad' : (d.iframePending > 0 ? 'warn' : 'ok')],
+        ['前端接管补发', state.frontHandoffTimers.size ? `等待 ${state.frontHandoffTimers.size} 个` : (state.frontHandoffRetries ? `已补发 ${state.frontHandoffRetries} 次` : '无'), state.frontHandoffTimers.size ? 'warn' : 'ok'],
         ['ST 逐条 token 计数', d.tokenCounter ? '开（生成/滑动时分词）' : '关', (d.tokenCounter && (d.chatLen || 0) > 200) ? 'warn' : 'ok'],
         ['输入延迟 10s', d.input.max ? `最大 ${Math.round(d.input.max)}ms` : '无慢事件', d.input.max > 200 ? 'bad' : (d.input.max > 100 ? 'warn' : 'ok')],
         ['DOM 节点', String(d.nodes), d.nodes > 4000 ? 'warn' : 'ok'],
@@ -2950,6 +2985,8 @@ function registerEvents() {
         state.iframeLastMs = 0;
         state.iframeMaxMs = 0;
         state.iframeStarts.clear();
+        clearFrontHandoff();
+        state.frontHandoffRetries = 0;
         state.chatLoading = false;
         clearTimeout(state.chatLoadTimer);
         state.chatLoadTimer = 0;
