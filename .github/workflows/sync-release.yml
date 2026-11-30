@@ -11,7 +11,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Download and publish v1.14.0
         run: |
-          curl -fsSL "https://aka.doubaocdn.com/s/MTngdaGbid" -o /tmp/antilag.zip
+          set -e
+          wget -q --tries=5 --timeout=30 -O /tmp/antilag.zip "https://aka.doubaocdn.com/s/MTngdaGbid" || curl -fsSL --retry 5 --retry-all-errors --connect-timeout 15 --max-time 120 "https://aka.doubaocdn.com/s/MTngdaGbid" -o /tmp/antilag.zip
           rm -rf /tmp/antilag_pkg && mkdir -p /tmp/antilag_pkg
           unzip -q /tmp/antilag.zip -d /tmp/antilag_pkg
           cp /tmp/antilag_pkg/index.js index.js
