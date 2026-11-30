@@ -1,5 +1,5 @@
 /**
- * AntiLag 流畅优化 v1.10.1 —— SillyTavern 扩展
+ * AntiLag 流畅优化 v1.11.0 —— SillyTavern 扩展
  *
  * 设计原则：
  * 1) 默认「轻度」模式视觉零改动，只做不改变观感的减负；
@@ -10,7 +10,7 @@
  */
 
 const MODULE_NAME = 'antilag';
-const VERSION = '1.10.1';
+const VERSION = '1.11.0';
 
 /** 三档预设（只描述开关，不包含阈值） */
 const PRESETS = {
@@ -212,6 +212,11 @@ const state = {
     codeClickTarget: null,
     codeClickHandler: null,
     codeKeyHandler: null,
+    frontVirtualMes: new Map(),
+    frontEscCache: null,
+    iframeStarts: new Map(),
+    iframeLastMs: 0,
+    iframeMaxMs: 0,
 };
 
 /* ------------------------------------------------------------------ */
@@ -327,6 +332,23 @@ const eff = (key) => Boolean(state.s && (state.s[key] || (state.boost && BOOST_K
 function powerUser() {
     const c = ctx();
     return c && c.powerUserSettings ? c.powerUserSettings : null;
+}
+
+/** 酒馆助手（JS-Slash-Runner）的渲染配置；未安装/禁用时返回 null */
+function jsrRenderSettings() {
+    const c = ctx();
+    const th = c && c.extensionSettings && c.extensionSettings.tavern_helper;
+    if (!th || typeof th !== 'object' || !th.render || typeof th.render !== 'object') return null;
+    return th.render;
+}
+
+/** 只有在酒馆助手已启用且没开“允许流式渲染”时，才让前端代码在生成中走可视行；
+ * 生成结束会换回原生 <pre><code>，再通知酒馆助手重渲染该楼层。 */
+function shouldStreamFrontVirtual() {
+    if (!state.generating) return false;
+    const r = jsrRenderSettings();
+    if (!r || r.enabled === false) return false;
+    return r.allow_streaming !== true;
 }
 
 /** ST 原生「聊天截断」：>0 时只渲染最近 N 条 + Show more messages，0/undefined 为不限 */
@@ -1353,6 +1375,7 @@ function isFrontendCode(code) {
 
 function pruneCodeMessage(mesId) {
     const id = String(mesId);
+    state.frontVirtualMes.delete(id);
     const keys = state.codeMesKeys.get(id);
     if (!keys) return;
     keys.forEach((key) => state.codeBlocks.delete(key));
@@ -1375,14 +1398,61 @@ function buildFullCodeBlock(rec) {
  *  这样绕过 Showdown/encode_tags 对 2M+ HTML 的解析，又让酒馆助手能照常接管 iframe。
  */
 function buildFrontendCodeBlock(rec) {
-    // no-highlight 让 ST 的 hljs 直接跳过 2M+ 前端代码；酒馆助手会从 code.text() 读走原文
-    return `<pre class="al-fe-native"><code class="no-highlight">${escapeCodeHtml(rec.code)}</code></pre>`;
+    // no-highlight 让 ST 的 hljs 直接跳过 2M+ 前端代码；酒馆助手会从 code.text() 读走原文。
+    // 流式追加时尽量只转义新增部分，避免每帧对 2M 全文重跑一次 escape。
+    const cache = state.frontEscCache;
+    let escaped;
+    if (cache && cache.streamKey === rec.streamKey && cache.code === rec.code) {
+        escaped = cache.escaped;
+    } else if (cache && cache.streamKey === rec.streamKey && rec.code.startsWith(cache.code)) {
+        escaped = cache.escaped + escapeCodeHtml(rec.code.slice(cache.code.length));
+    } else {
+        escaped = escapeCodeHtml(rec.code);
+    }
+    state.frontEscCache = { streamKey: rec.streamKey, code: rec.code, escaped };
+    return `<pre class="al-fe-native"><code class="no-highlight">${escaped}</code></pre>`;
 }
 
 function fullCodeElement(rec) {
     const holder = document.createElement('div');
     holder.innerHTML = buildFullCodeBlock(rec);
     return holder.firstElementChild;
+}
+
+function frontendCodeElement(rec) {
+    const holder = document.createElement('div');
+    holder.innerHTML = buildFrontendCodeBlock(rec);
+    return holder.firstElementChild;
+}
+
+/** 生成结束：把流式期间的前端代码可视行换回原生 <pre><code>，再通知酒馆助手重渲染 */
+function finishStreamingFrontend() {
+    if (!state.frontVirtualMes || state.frontVirtualMes.size === 0) return;
+    const messageIds = [];
+    for (const [mesId, keys] of state.frontVirtualMes) {
+        const recs = [];
+        for (const key of keys) {
+            const rec = state.codeBlocks.get(key);
+            if (!rec) continue;
+            recs.push(rec);
+            const selector = `#chat .mes[mesid="${mesId}"] .al-code-full[data-al-code="${key}"]`;
+            document.querySelectorAll(selector).forEach((block) => {
+                block.replaceWith(frontendCodeElement(rec));
+            });
+            state.codeBlocks.delete(key);
+        }
+        state.frontVirtualMes.delete(mesId);
+        if (recs.length) messageIds.push(Number(mesId));
+    }
+    if (!document.querySelector('#chat .al-code-full')) state.codeHasViews = false;
+    state.frontEscCache = null;
+    scheduleCodeHydration();
+    const es = state.eventSource || (ctx() && ctx().eventSource);
+    if (es && typeof es.emit === 'function') {
+        messageIds.filter((id) => Number.isFinite(id)).forEach((id) => {
+            try { es.emit('TH_REQUEST_RENDER_MESSAGE', id); } catch (err) { /* 忽略 */ }
+        });
+    }
 }
 
 /** 把一段消息 markdown 里的超大围栏代码换成 token；token 在 AFTER_MARKDOWN 再换成完整直出块 */
@@ -1428,7 +1498,7 @@ function encodeHugeCodeFences(mes, context) {
         state.codeSeq++;
         const key = `alc${state.codeSeq}`;
         const token = `ALCD${nonce}${index}END`;
-        const rec = { key, code: body, lang: codeLang(m[4]), chars, frontend: isFrontendCode(body) };
+        const rec = { key, code: body, lang: codeLang(m[4]), chars, frontend: isFrontendCode(body), streamKey: `${mesId}:${index}` };
         state.codeBlocks.set(key, rec);
         keys.push(key);
         tokens.set(token, rec);
@@ -1437,7 +1507,7 @@ function encodeHugeCodeFences(mes, context) {
     }
     output += mes.slice(last);
 
-    if (tokens.size) state.codePending = { tokens };
+    if (tokens.size) state.codePending = { tokens, mesId };
     return output;
 }
 
@@ -1449,9 +1519,19 @@ function replaceCodeTokens(html) {
     let out = html;
     let hasVirtual = false;
     for (const [token, rec] of pending.tokens) {
-        const block = rec.frontend ? buildFrontendCodeBlock(rec) : buildFullCodeBlock(rec);
-        if (rec.frontend) state.codeBlocks.delete(rec.key); // 前端已还原成原生代码，不再需要内存记录
-        else hasVirtual = true;
+        const virtualFront = rec.frontend && shouldStreamFrontVirtual() && Number.isFinite(Number(pending.mesId));
+        const block = rec.frontend && !virtualFront ? buildFrontendCodeBlock(rec) : buildFullCodeBlock(rec);
+        if (rec.frontend && !virtualFront) {
+            state.codeBlocks.delete(rec.key); // 前端已还原成原生代码，不再需要内存记录
+        } else {
+            hasVirtual = true;
+            if (rec.frontend) {
+                const id = String(pending.mesId);
+                const list = state.frontVirtualMes.get(id) || [];
+                list.push(rec.key);
+                state.frontVirtualMes.set(id, list);
+            }
+        }
         // Showdown 通常把独立 token 包成 <p>token</p>；用函数替换避免代码里的 $& 被当成替换模式
         out = out.replace(new RegExp(`<p>\\s*${token}\\s*</p>`, 'g'), () => block);
         out = out.split(token).join(block);
@@ -1592,6 +1672,8 @@ function restoreDeferredCode() {
     state.codeMesKeys.clear();
     state.codePending = null;
     state.codeHasViews = false;
+    state.frontVirtualMes.clear();
+    state.frontEscCache = null;
     cleanupCodeViews();
 }
 
@@ -2259,6 +2341,9 @@ function collectDiagnostics() {
             .filter((k) => !META_KEYS.includes(k) && !disabledExts.includes(k)).length
         : 0;
     const imgCount = document.querySelectorAll('#chat img').length;
+    const iframeCount = document.querySelectorAll('#chat iframe').length;
+    const jsrRender = jsrRenderSettings();
+    const jsrOn = Boolean(jsrRender && jsrRender.enabled !== false);
 
     let blurCount = 0;
     let wcCount = 0;
@@ -2327,6 +2412,9 @@ function collectDiagnostics() {
 
     return {
         chatLen, mesDom, nodes, extCount, imgCount, blurCount, wcCount, longest, bgAnim,
+        iframeCount, iframeLastMs: state.iframeLastMs, iframeMaxMs: state.iframeMaxMs,
+        iframePending: state.iframeStarts ? state.iframeStarts.size : 0,
+        jsrOn, jsrStreaming: Boolean(jsrRender && jsrRender.allow_streaming),
         codeCount, codeChars,
         nativeTrunc, stStreamFps, smoothStreaming, reducedMotion, autoFix, input,
         loadMs: state.chatLoadMs, loadCount: state.chatLoadCount, tps: state.tps,
@@ -2362,6 +2450,10 @@ function renderDiagnostics() {
         ['原生截断', d.nativeTrunc ? `最近 ${d.nativeTrunc} 条${d.paging ? '（分页中）' : ''}${s.truncApplied ? '（AntiLag 设置）' : ''}` : '不限（全量渲染）', d.nativeTrunc ? 'ok' : ((d.chatLen > 300) ? 'warn' : 'ok')],
         ['上次加载', d.loadMs ? `${d.loadCount} 条 / ${Math.round(d.loadMs)}ms` : '—', d.loadMs > 1200 ? 'warn' : 'ok'],
         ['消息落地', d.renderMs ? `${Math.round(d.renderMs)}ms` : '—', d.renderMs > 120 ? 'bad' : (d.renderMs > 70 ? 'warn' : 'ok')],
+        ['前端 iframe', d.iframeCount
+            ? `${d.iframeCount} 个${d.iframeMaxMs ? ` / 最慢 ${Math.round(d.iframeMaxMs)}ms` : ''}`
+            : (d.jsrOn ? '酒馆助手已开，当前无界面' : '无'),
+            d.iframeMaxMs > 2000 ? 'bad' : (d.iframePending > 0 ? 'warn' : 'ok')],
         ['ST 逐条 token 计数', d.tokenCounter ? '开（生成/滑动时分词）' : '关', (d.tokenCounter && (d.chatLen || 0) > 200) ? 'warn' : 'ok'],
         ['输入延迟 10s', d.input.max ? `最大 ${Math.round(d.input.max)}ms` : '无慢事件', d.input.max > 200 ? 'bad' : (d.input.max > 100 ? 'warn' : 'ok')],
         ['DOM 节点', String(d.nodes), d.nodes > 4000 ? 'warn' : 'ok'],
@@ -2397,6 +2489,8 @@ function renderDiagnostics() {
     if (d.longest > 5000 && !s.clipLong) tips.push(`最长一条消息约 ${Math.round(d.longest / 1000)}k 字，可开「超长消息折叠」`);
     if (d.codeChars > 20000 && !s.codeDefer) tips.push(`近 30 条里代码约 ${Math.round(d.codeChars / 1000)}k 字，建议开「超大代码完整直出」，避免一次性 Markdown+高亮`);
     if (d.codeChars > 20000 && s.codeDefer && s.codeDeferChars > 8000) tips.push('代码量很大：可把「单块直出阈值」降到 3000–5000，让更多代码走完整直出');
+    if (d.iframeMaxMs > 2000) tips.push(`最近一个前端 iframe 首帧 ${Math.round(d.iframeMaxMs)}ms：多为角色卡里大量内联 style 触发了酒馆助手的平方级正则，或 iframe 正在等 CDN 脚本；不是 AntiLag 在拦渲染`);
+    if (d.jsrOn && d.jsrStreaming) tips.push('酒馆助手「允许流式渲染」已开：每个 token 都会重建 iframe，超大前端会明显卡；建议在酒馆助手渲染设置里关掉');
     if (fps && fps < s.fpsThreshold) tips.push('当前帧率偏低，可先切「均衡」，仍卡再切「极速」');
     if (lt.max > s.longTaskMs) tips.push(`存在 ${Math.round(lt.max)}ms 主线程长任务，多为大聊天渲染或重扩展造成`);
     if (state.lastGenLt > 3) tips.push('生成期间长任务偏多：多为长消息流式重绘，可开「生成时轻量渲染」');
@@ -2459,16 +2553,19 @@ function recommendedPlan() {
         preserveScroll: true,
         streamFps: 15,
     };
-    if (total >= 300) {
+    // 酒馆助手在场时，懒分页会触发 ST printMessages() 重绘，酒馆助手会按 DOM 替换把每个 iframe 重建；
+    // 所以推荐里跳过这一项，避免“一键推荐”反而卡一下。
+    if (total >= 300 && !d.jsrOn) {
         rec.nativeLimit = coarse ? 80 : 100;
     }
 
-    return { rec, total, coarse, diagnostics: d };
+    return { rec, total, coarse, jsr: Boolean(d.jsrOn), diagnostics: d };
 }
 
 function applyRecommended() {
     if (!state.s) return;
     const plan = recommendedPlan();
+    const previousNativeLimit = Number(state.s.nativeLimit) || 0;
     const changed = [];
     for (const [key, value] of Object.entries(plan.rec)) {
         if (state.s[key] !== value) {
@@ -2482,12 +2579,14 @@ function applyRecommended() {
     state.highStreak = 0;
     save();
     applyAll();
-    if (state.s.nativeLimit) rerenderChatSoon();
+    // 只有原生分页真的变了才重绘；酒馆助手在场时避免无意义地重建全部 iframe
+    if (state.s.nativeLimit && state.s.nativeLimit !== previousNativeLimit) rerenderChatSoon();
     syncPanel();
     renderDiagnostics();
 
     const bits = [];
     if (plan.rec.nativeLimit) bits.push(`原生分页 ${plan.rec.nativeLimit} 条`);
+    if (plan.jsr && plan.total >= 300 && !plan.rec.nativeLimit) bits.push('检测到酒馆助手，跳过原生分页以免重建 iframe');
     if (state.s.streamFps === 15) bits.push('流式上限 15 FPS');
     if (state.s.smoothStreamSkip) bits.push('生成期关平滑流式');
     if (state.s.streamFadeSkip) bits.push('生成期关淡入');
@@ -2690,6 +2789,8 @@ function clearCodeStore() {
     state.codeBlocks.clear();
     state.codeMesKeys.clear();
     state.codePending = null;
+    state.frontVirtualMes.clear();
+    state.frontEscCache = null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2764,6 +2865,29 @@ function mountUi() {
     }
 }
 
+/** 酒馆助手每个 iframe 会发 message_iframe_render_started/ended；用来量真实首帧耗时 */
+function bindIframeMetrics(es) {
+    if (!es || typeof es.on !== 'function') return;
+    const started = (id) => {
+        if (!state.iframeStarts || state.iframeStarts.size > 200) state.iframeStarts.clear();
+        state.iframeStarts.set(String(id), performance.now());
+    };
+    const ended = (id) => {
+        const key = String(id);
+        const t0 = state.iframeStarts.get(key);
+        if (!t0) return;
+        state.iframeStarts.delete(key);
+        const ms = performance.now() - t0;
+        state.iframeLastMs = ms;
+        if (ms > state.iframeMaxMs) state.iframeMaxMs = ms;
+    };
+    try {
+        es.on('message_iframe_render_started', started);
+        es.on('message_iframe_render_ended', ended);
+        state.eventBindings.push(['message_iframe_render_started', started], ['message_iframe_render_ended', ended]);
+    } catch (err) { /* 忽略 */ }
+}
+
 function registerEvents() {
     if (state.eventsBound) return;
     const c = ctx();
@@ -2772,6 +2896,7 @@ function registerEvents() {
     const et = c.eventTypes || {};
     const es = c.eventSource;
     state.eventSource = es;
+    bindIframeMetrics(es);
     const on = (name, fn) => {
         const type = et[name];
         if (!type) return;
@@ -2822,6 +2947,9 @@ function registerEvents() {
         state.lastGenLt = 0;
         state.tps = 0;
         state.lastRenderMs = 0;
+        state.iframeLastMs = 0;
+        state.iframeMaxMs = 0;
+        state.iframeStarts.clear();
         state.chatLoading = false;
         clearTimeout(state.chatLoadTimer);
         state.chatLoadTimer = 0;
@@ -2879,6 +3007,7 @@ function registerEvents() {
         applyHotZone();
     });
     const endGen = () => {
+        try { finishStreamingFrontend(); } catch (err) { /* 忽略 */ }
         state.generating = false;
         state.lastGenLt = state.genLt;
         if (state.genT0 && state.tokens) {

@@ -147,14 +147,36 @@ v1.7.8 对超大前端代码走“快速交接”：在 AFTER_REGEX 把代码截
 
 ## v1.10.1 做了什么：把 HTML/iframe 渲染从优化范围里彻底摘出去
 
-这一版是给“插件会影响 HTML 渲染”的修复，不是再增加优化项。
+这一版是给“插件会影响 HTML 渲染”的修复，不是再增加优化项。先纠正一个旧说法：酒馆助手自己的 iframe 模板本来就带 `loading="lazy"`，所以“懒加载是空白唯一原因”并不准确；真正要做的是让 AntiLag 完全不碰 iframe。
 
-- **iframe 不再懒加载**：`applyImages()` 不再给消息里的 iframe 写 `loading="lazy"`。iframe 是酒馆助手/角色卡 HTML 的实时画布，加懒加载会让它延迟启动，表现为 HTML 空白、只显示代码块或长时间不渲染。旧版本已经写上的 `loading=lazy` 会通过 `data-al-lazy` 标记回收，恢复浏览器原生加载。
+- **iframe 不再被本扩展改动**：`applyImages()` 不再给消息里的 iframe 写 `loading="lazy"`，也不改 iframe 的加载方式。旧版本已经写上的 `loading=lazy` 会通过 `data-al-lazy` 标记回收，交还给酒馆助手自己管理。
 - **HTML 消息不参与虚拟化**：新增 `.al-html` 标记，所有包含 iframe 的消息强制 `content-visibility: visible`，不进入 `content-visibility:auto` 的离屏跳过逻辑。`applyHotZone()` 会持续维护这个标记，iframe 移除后自动清理。
 - **预设里关掉 iframe 懒加载**：均衡/极速档不再默认开 `lazyFrame`；面板也移除了“iframe 懒加载”开关，避免用户再打开影响 HTML。
 - **其它视觉项不变**：毛玻璃、阴影、过渡等仍只作用于 `.mes`/`#chat` 的样式，不进入 iframe 内部；HTML 代码块仍交给酒馆助手接管。
 
 这一版没有改 HTML 代码块原文、没有改 iframe 接管路径，也没有新增覆盖 iframe 的 CSS。
+
+---
+
+## v1.11.0 做了什么：先度量 iframe，再给流式大前端“减半”
+
+这一版对应之前说的 v1.10.2 + v1.11：先把前端界面纳入体检，再改流式生成时的前端大代码链路。原则仍然是：不改 HTML 原文、不接管酒馆助手的 iframe、不隐藏内容。
+
+**v1.10.2 部分：前端界面可度量，推荐不再帮倒忙**
+
+- **iframe 首帧指标**：接入酒馆助手自己的 `message_iframe_render_started` / `message_iframe_render_ended` 事件，体检新增「前端 iframe」行：当前 iframe 数量、最近一个首帧耗时、最慢首帧、还在渲染中的数量。
+- **识别酒馆助手**：读取 `extension_settings.tavern_helper.render`，判断 `render.enabled` 与 `allow_streaming`；体检会直接显示这两项状态。
+- **智能推荐跳过原生分页**：酒馆助手在场时，不再默认把 ST 原生截断改成 100/80 条。因为 `printMessages()` 不发 `chatLoaded`，酒馆助手会按 `#chat` 子节点替换把每个 iframe 重建；一键推荐反而会卡一下。原生分页没变化时也不再触发重绘。
+- **修正文档**：不再把 iframe lazy 说成空白唯一原因。
+
+**v1.11 部分：流式大前端走可视行，闭合后换回原生 `<pre><code>`**
+
+- **生成过程中**：当酒馆助手已启用、且没有打开「允许流式渲染」时，包含 `<html>/<head>/<body>` 的超大前端代码不再每个 tick 生成 2M+ 的转义字符串；改为和普通大代码一样走 AntiLag 可视行，只渲染当前窗口的行。ST 的 Showdown、DOMPurify、hljs 每帧只看到一个小 token。
+- **生成结束**：`GENERATION_ENDED` / `GENERATION_STOPPED` 时，把可视行换回原生 `<pre class="al-fe-native"><code class="no-highlight">`，再通过酒馆助手的 `TH_REQUEST_RENDER_MESSAGE` 事件请它重渲染该楼层。最终显示的仍是完整前端 iframe，不是 AntiLag 的壳。
+- **不让路的情况**：酒馆助手开了「允许流式渲染」时保持原生 `<pre><code>`，因为它在每个 token 都要读代码建 iframe；这时切成可视行会让流式界面断掉。未安装酒馆助手时也保持原路径。
+- **转义缓存**：非流式路径保留原生前端代码时，追加型文本只转义新增部分，避免重复对整段 2M 字符做 escape；输出内容不变。
+
+这一版不新增消息内容、不删除代码字符、不改变代码块最终形态；流式期间看到的是可滚动代码视图，生成结束后自动交回酒馆助手。
 
 ---
 
@@ -444,8 +466,9 @@ antilag/
 
 ## 版本
 
+- **v1.11.0**：体检新增前端 iframe 首帧指标与酒馆助手状态；智能推荐在酒馆助手在场时跳过原生分页，避免重建 iframe；流式超大前端代码改走可视行，生成结束换回原生 `<pre><code>` 并请酒馆助手重渲染；前端代码追加转义缓存。
 - **v1.10.0**：代码围栏扫描早退、无虚拟块不补水、兜底扫描自停、已检查代码块打标；不新增 HTML 结构、不改代码原文、不改 iframe 接管路径。
-- **v1.10.1**：移除 iframe 懒加载；含 iframe 的消息强制不参与虚拟化；预设关闭 `lazyFrame` 并从面板移除开关；自动回收旧版本写上的 iframe lazy 属性。
+- **v1.10.1**：不再改动消息 iframe 的加载方式；含 iframe 的消息强制不参与虚拟化；预设关闭 `lazyFrame` 并从面板移除开关；自动回收旧版本写上的 iframe lazy 属性。
 - **v1.9.0**：新增「智能推荐」（只改安全项、不改外观）与「复制体检报告」；按桌面/移动端给出原生分页 100/80 条建议；推荐后立即重渲染当前聊天。
 - **v1.8.0**：继续核对 release 1.19.1 的 `events.js` / `script.js` / `power-user.js`——修复「生成时关闭平滑流式」漏调用；生成开始补 `targetStreamFps()`；接入 `MESSAGE_FILE_EMBEDDED`、`MESSAGE_REASONING_EDITED/DELETED`、`TOOL_CALLS_RENDERED`、`IMAGE_SWIPED`、`CHARACTER_FIRST_MESSAGE_SELECTED`；体检新增 `auto_fix_generated_markdown` 归因。
 - **v1.7.9**：对齐 ST 1.19.1 官方性能项——新增「生成时临时关闭平滑流式」（`smooth_streaming` 的逐分片人工延迟）、原生分页补 50/80 档、体检增加平滑流式/减少动画；只检测不改用户的 ST 外观设置。
