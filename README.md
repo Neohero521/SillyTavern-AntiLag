@@ -35,7 +35,7 @@
 | --- | --- | --- |
 | `showMoreMessages` 会先量 `prevHeight`，前插消息后按 `newHeight - prevHeight` 补 `scrollTop` | 虚拟化会让新前插消息只按估算高度记账，高度差算错 → 点「Show more」会跳位 | **只要 `#show_more_messages` 存在就不做虚拟化**；折叠历史同样让路 |
 | `chat_truncation` 只影响 `printMessages` 的渲染量，不影响 prompt 上下文 | 借用原生分页是「最原生、最不容易出 bug」的减负手段 | 面板新增「借用 ST 原生分页」（不改 / 最近 50 / 80 / 100 / 150 / 300），记录原值，停用、暂停、选回「不改」都还原；你若自己在 ST 里改过，就不覆盖你的值 |
-| `updateMessageElement` 每次渲染都会重设 `.avatar img` 的 `src` | 对 `#chat img` 全量懒加载会让头像在滚动时闪加载 | 懒加载只作用于 `.mes_block img`（正文图/媒体）与 `.mes_block iframe`，**头像不碰** |
+| `updateMessageElement` 每次渲染都会重设 `.avatar img` 的 `src` | 对 `#chat img` 全量懒加载会让头像在滚动时闪加载 | 懒加载只作用于 `.mes_block img`（正文图/媒体），**头像不碰**；iframe 在 v1.10.1 起完全不碰 |
 | `power_user.message_token_count_enabled` 默认 **false**，开启后消息落地与滑动都要 `getTokenCountAsync` | 这是可归因的额外分词开销，不是玄学 | 体检新增「ST 逐条 token 计数」并给建议；**不擅自改你的设置** |
 | `power_user.auto_fix_generated_markdown` 默认 **true**，每次渲染对整条消息跑 `fixMarkdown` | 长消息渲染成本之一 | 体检显示状态（同样只报告，不动设置） |
 | `MESSAGE_RECEIVED` / `*_MESSAGE_RENDERED` 在 `append` + `scrollChatToBottom` 之后触发 | 能量「消息落地后到稳定一帧」的真实收尾耗时（含 TTS/总结类扩展） | 体检新增「消息落地」 |
@@ -73,7 +73,7 @@
 | 扩展的启停真相是 `extension_settings.disabledExtensions` 数组，`isEnabled` 判断都走它 | 只按「设置里有没有这个键」统计，会把装了但停用的扩展算成负担，归因会错 | 体检按 `disabledExtensions` 过滤，新增「重型扩展」行：`expressions / vectors / caption / translate / tts / memory / quickReply / sd / regex`，并给出「随消息或生成触发额外工作」的建议 |
 | `scrollChatToBottom` 在流式每个 tick 都读一次 `chatElement[0].scrollHeight`（`waitForFrame` 下按帧节流） | 最后一条消息必须真实参与布局，否则 `scrollHeight` 只能按估高算，滚动会抖 | 保留并强化 v1.4 规则：生成期 `.mes:last-child` 强制 `content-visibility: visible`，消息落地事件补热区标记 |
 | `saveChatDebounced` 是 debounce + `saveChatConditional`，不在每个 token 上序列化整份 chat | 生成期的卡不是存档造成的；关自动保存只会丢数据 | 不提供「关闭自动保存」这类危险开关，README 明确说明 |
-| `appendMediaToMessage` 只挂 DOM，1.19.1 没有给聊天媒体加 `autoplay` | 不需要为视频/音频自动播放额外做处理 | 维持只对 `.mes_block img/iframe` 做懒加载 |
+| `appendMediaToMessage` 只挂 DOM，1.19.1 没有给聊天媒体加 `autoplay` | 不需要为视频/音频自动播放额外做处理 | 只对 `.mes_block img` 做懒加载；iframe 保持原生加载（v1.10.1 修正） |
 | `getChat` 没有渐进式首屏加载，`showMoreMessages` 的 `messagesToLoad` 只是可选入参 | 打开聊天就是一次性渲染 N 条，首屏耗时全在主线程 | 「上次加载」指标依然准确；控制首屏条数仍靠 ST 原生分页 |
 | 我们自己的「超长消息折叠」每次都要读所有未折叠消息的全文来判断长度 | 消息多且长时，光是判断就接近 O(总字数)，属于扩展自带的隐形开销 | 改为「签名 + dirty 标记」：只有消息增减、阈值变化、编辑/滑动后才全量扫；平时只复核已折叠的少量消息 |
 | 体检里的节点数原来用 `document.querySelectorAll('*')` | 在超大 DOM 上会分配一个包含所有节点的数组，体检本身可能卡一下 | 改用 `getElementsByTagName('*')` 的 live length，不产生数组 |
@@ -144,6 +144,19 @@
 v1.7.8 对超大前端代码走“快速交接”：在 AFTER_REGEX 把代码截成 token，绕过 `fixMarkdown`、`encode_tags` 和 Showdown 对 2M+ HTML 的解析；AFTER_MARKDOWN 再直接还原成原生 `<pre><code class="no-highlight">`，让 ST 的 hljs 跳过，酒馆助手照常从中读出完整代码并渲染 iframe。
 
 普通 JS/CSS/超长文本代码块仍走 AntiLag 虚拟直出；前端代码块不再变成 AntiLag 的加载中壳。
+
+## v1.10.1 做了什么：把 HTML/iframe 渲染从优化范围里彻底摘出去
+
+这一版是给“插件会影响 HTML 渲染”的修复，不是再增加优化项。
+
+- **iframe 不再懒加载**：`applyImages()` 不再给消息里的 iframe 写 `loading="lazy"`。iframe 是酒馆助手/角色卡 HTML 的实时画布，加懒加载会让它延迟启动，表现为 HTML 空白、只显示代码块或长时间不渲染。旧版本已经写上的 `loading=lazy` 会通过 `data-al-lazy` 标记回收，恢复浏览器原生加载。
+- **HTML 消息不参与虚拟化**：新增 `.al-html` 标记，所有包含 iframe 的消息强制 `content-visibility: visible`，不进入 `content-visibility:auto` 的离屏跳过逻辑。`applyHotZone()` 会持续维护这个标记，iframe 移除后自动清理。
+- **预设里关掉 iframe 懒加载**：均衡/极速档不再默认开 `lazyFrame`；面板也移除了“iframe 懒加载”开关，避免用户再打开影响 HTML。
+- **其它视觉项不变**：毛玻璃、阴影、过渡等仍只作用于 `.mes`/`#chat` 的样式，不进入 iframe 内部；HTML 代码块仍交给酒馆助手接管。
+
+这一版没有改 HTML 代码块原文、没有改 iframe 接管路径，也没有新增覆盖 iframe 的 CSS。
+
+---
 
 ## v1.10.0 做了什么：只优化算法，不改变 HTML 显示、渲染和加载
 
@@ -249,7 +262,7 @@ v1.7.8 对超大前端代码走“快速交接”：在 AFTER_REGEX 把代码截
 | 消息进出场动画拖慢滚动 | 每条消息的 `transition` / 关键帧 | 关消息区过渡与动画 | 极速档 |
 | **流式输出越打越卡** | 每 tick 对整条消息重跑正则+净化+Markdown，默认 30 FPS | 生成期隔离 `.last_mes` 重特效；可选「流式降频」到 15–20 FPS | 生成隔离开；降频关 |
 | 滚动时图片解码掉帧 | 所有图片同步解码（ST 未做懒加载） | `loading="lazy"` + `decoding="async"` | 开 |
-| 消息里嵌网页/视频卡整页 | iframe 立即加载 | iframe `loading="lazy"` | 均衡档 |
+| 消息里嵌网页/视频卡整页 | iframe 立即加载是 HTML 渲染的一部分，不应延迟 | 不处理 iframe，保持原生加载 | — |
 | 单条超长回复拖动卡 | 巨型文本节点反复重排 | 超长消息先折前段，点「展开全文」 | 关（可选） |
 | **打开角色卡就卡几秒** | ST 的 `RA_CountCharTokens` 对简介/示例/首条消息逐字段 `await getTokenCountAsync()`；字段里塞几十万字符代码时最明显 | 「跳过超大角色字段 Token 统计」：字段超过阈值就跳过统计（只影响数字显示，不改内容） | 开（20000 字） |
 | **消息里几十个代码块，越滚越卡** | Showdown 解析全部代码，落地后 hljs 对每个 `pre code` 一次性高亮 | 超大代码直出：单块超 8000 字，或整条消息代码总量超 30000 字，绕过 Showdown 与 hljs；DOM 只保留当前滚动窗口的行 | 开 |
@@ -269,7 +282,7 @@ v1.7.8 对超大前端代码走“快速交接”：在 AFTER_REGEX 把代码截
 | 档位 | 适合 | 包含 |
 | --- | --- | --- |
 | **轻度**（默认） | 只想更顺，不想画面变样 | 虚拟化、懒加载、生成轻量渲染、清理 will-change、滚动期降载 |
-| **均衡** | 用了毛玻璃/发光主题，能接受画面变朴素 | 轻度 + 关聊天区毛玻璃/滤镜（含输入条）+ 停背景动画 + iframe 懒加载 |
+| **均衡** | 用了毛玻璃/发光主题，能接受画面变朴素 | 轻度 + 关聊天区毛玻璃/滤镜（含输入条）+ 停背景动画 |
 | **极速** | 手机端、长聊天、明显掉帧 | 均衡 + 关阴影 + 关过渡 + `contain` 隔离 + 折叠历史（保留 100 条） |
 
 单项开关可自由改，改完徽标显示「自定义」，不会被预设覆盖。
@@ -283,7 +296,7 @@ v1.7.8 对超大前端代码走“快速交接”：在 AFTER_REGEX 把代码截
 - **三档模式**：轻度 / 均衡 / 极速，一键切换（入口只在扩展面板，不再有悬浮窗）。
 - **体验保护**：编辑消息（含推理块）时暂停、选中文本时暂停、切换保持滚动位置、暂停 10 分钟做 A/B。
 - **滚动期降载**：滚动中暂时屏蔽消息按钮的 hover 命中与过渡，停手立刻恢复；可选「滚动时临时关模糊」（默认关，低配机可开，会有一瞬视觉跳变）。
-- **渲染减负**：消息虚拟化（阈值 30–500，热区 30 条永不虚拟化）、生成时轻量渲染、正文图片/iframe 懒加载（头像不碰）、清理 will-change、关毛玻璃、停动画背景、关阴影、关过渡、`contain` 隔离聊天区。
+- **渲染减负**：消息虚拟化（阈值 30–500，热区 30 条永不虚拟化；含 iframe 的消息不参与）、生成时轻量渲染、正文图片懒加载（头像不碰，iframe 不碰）、清理 will-change、关毛玻璃、停动画背景、关阴影、关过渡、`contain` 隔离聊天区。
 - **生成时临时关闭流式淡入**（新）：ST 的淡入每个 tick 都要整条消息重新分词并 morphdom，长消息时关掉收益很大；只在生成期生效，结束自动还原。
 - **生成时临时关闭平滑流式**（v1.7.9）：ST 1.19.1 的 `smooth_streaming` 会在每个流式分片之间插入人工延迟，长回复更慢；轻度档默认关，均衡/极速档默认开，生成期关闭，结束自动还原。
 - **流式降频**（新）：把 ST 的流式刷新上限压到 20/15/10 FPS，明显减少「正则+净化+Markdown」的重复解析；原值会被记录并在停用时还原。
@@ -432,6 +445,7 @@ antilag/
 ## 版本
 
 - **v1.10.0**：代码围栏扫描早退、无虚拟块不补水、兜底扫描自停、已检查代码块打标；不新增 HTML 结构、不改代码原文、不改 iframe 接管路径。
+- **v1.10.1**：移除 iframe 懒加载；含 iframe 的消息强制不参与虚拟化；预设关闭 `lazyFrame` 并从面板移除开关；自动回收旧版本写上的 iframe lazy 属性。
 - **v1.9.0**：新增「智能推荐」（只改安全项、不改外观）与「复制体检报告」；按桌面/移动端给出原生分页 100/80 条建议；推荐后立即重渲染当前聊天。
 - **v1.8.0**：继续核对 release 1.19.1 的 `events.js` / `script.js` / `power-user.js`——修复「生成时关闭平滑流式」漏调用；生成开始补 `targetStreamFps()`；接入 `MESSAGE_FILE_EMBEDDED`、`MESSAGE_REASONING_EDITED/DELETED`、`TOOL_CALLS_RENDERED`、`IMAGE_SWIPED`、`CHARACTER_FIRST_MESSAGE_SELECTED`；体检新增 `auto_fix_generated_markdown` 归因。
 - **v1.7.9**：对齐 ST 1.19.1 官方性能项——新增「生成时临时关闭平滑流式」（`smooth_streaming` 的逐分片人工延迟）、原生分页补 50/80 档、体检增加平滑流式/减少动画；只检测不改用户的 ST 外观设置。

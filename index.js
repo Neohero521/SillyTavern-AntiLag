@@ -1,5 +1,5 @@
 /**
- * AntiLag 流畅优化 v1.10.0 —— SillyTavern 扩展
+ * AntiLag 流畅优化 v1.10.1 —— SillyTavern 扩展
  *
  * 设计原则：
  * 1) 默认「轻度」模式视觉零改动，只做不改变观感的减负；
@@ -10,7 +10,7 @@
  */
 
 const MODULE_NAME = 'antilag';
-const VERSION = '1.10.0';
+const VERSION = '1.10.1';
 
 /** 三档预设（只描述开关，不包含阈值） */
 const PRESETS = {
@@ -20,12 +20,12 @@ const PRESETS = {
         containChat: false, trimHistory: false, clipLong: false, smoothStreamSkip: false,
     },
     standard: {
-        virtualize: true, lazyImg: true, genLite: true, willChange: true, lazyFrame: true,
+        virtualize: true, lazyImg: true, genLite: true, willChange: true, lazyFrame: false,
         killBlur: true, killBgAnim: true, killShadow: false, killTransitions: false,
         containChat: false, trimHistory: false, clipLong: false, smoothStreamSkip: true,
     },
     turbo: {
-        virtualize: true, lazyImg: true, genLite: true, willChange: true, lazyFrame: true,
+        virtualize: true, lazyImg: true, genLite: true, willChange: true, lazyFrame: false,
         killBlur: true, killBgAnim: true, killShadow: true, killTransitions: true,
         containChat: true, trimHistory: true, clipLong: false, smoothStreamSkip: true,
     },
@@ -100,7 +100,6 @@ const TOGGLES = [
     ['al-genlite', 'genLite'],
     ['al-virtualize', 'virtualize'],
     ['al-lazy', 'lazyImg'],
-    ['al-lazyframe', 'lazyFrame'],
     ['al-fadeskip', 'streamFadeSkip'],
     ['al-smoothskip', 'smoothStreamSkip'],
     ['al-willchange', 'willChange'],
@@ -535,7 +534,7 @@ function buildCss() {
     if (document.body.classList.contains('antilag-virt')) {
         css += [
             '/* 消息虚拟化：只对「热区之外」的消息跳过布局与绘制，热区（最近 30 条）永不跳过 */',
-            'body.antilag-virt #chat .mes:not(.al-hot){content-visibility:auto;contain-intrinsic-size:var(--al-cv-size, 240px);contain-intrinsic-size:auto var(--al-cv-size, 240px);will-change:auto;}',
+            'body.antilag-virt #chat .mes:not(.al-hot):not(.al-html):not(:has(iframe)){content-visibility:auto;contain-intrinsic-size:var(--al-cv-size, 240px);contain-intrinsic-size:auto var(--al-cv-size, 240px);will-change:auto;}',
             '/* contain-intrinsic-size 的 auto 会记住上次真实高度，未渲染过的用实测中位数兜底，避免滚动条抖动 */',
             '',
         ].join('\n');
@@ -704,8 +703,10 @@ function applyHotZone() {
             while (hots.length) hots[0].classList.remove('al-hot');
             state.hotTotal = 0;
         }
+        chat.querySelectorAll('.mes.al-html').forEach((m) => m.classList.remove('al-html'));
         return;
     }
+    markHtmlMessages();
     const total = mes.length;
     const hot = Math.min(30, total);
     // 只动尾部热区；消息总数变化（前插/删除）时才清理一次旧热区，避免每次扫描全部消息
@@ -952,6 +953,7 @@ function clearStructural() {
     chat.querySelectorAll('.al-clip-btn').forEach((el) => el.remove());
     chat.querySelectorAll('.mes[data-al-expanded]').forEach((el) => { delete el.dataset.alExpanded; });
     chat.querySelectorAll('.mes.al-hot').forEach((el) => el.classList.remove('al-hot'));
+    chat.querySelectorAll('.mes.al-html').forEach((el) => el.classList.remove('al-html'));
     state.hotTotal = 0;
     // 关闭/卸载后不留签名，重新启用时要重新做一次全量判定
     state.trimSig = 'off';
@@ -982,10 +984,11 @@ function applyImages() {
     // 暂停/禁用时扫描仍可能被其它事件触发，这里必须一起收掉，避免「暂停了还在加属性」
     if (!isOn()) { clearImages(); return; }
     const wantImg = eff('lazyImg');
-    const wantFrame = eff('lazyFrame');
-    // 两个开关独立：关图片不能顺手把 iframe 的懒加载也撤掉（v1.6.1 修正）
+    // iframe 是酒馆助手/角色卡 HTML 的实时画布：绝不加 loading=lazy，
+    // 否则 iframe 可能一直不启动、不渲染，表现为“HTML 空白/只有代码块”。
+    // 同时回收旧版本可能已经写上的属性，恢复原生加载。
+    clearLazy('#chat .mes_block iframe[data-al-lazy]');
     if (!wantImg) clearLazy('#chat .mes_block img[data-al-lazy]');
-    if (!wantFrame) clearLazy('#chat .mes_block iframe[data-al-lazy]');
     // 只处理消息正文里的图（含媒体块）：头像同 URL 且尺寸小，懒加载反而会在滚动时闪加载
     if (wantImg) {
         document.querySelectorAll('#chat .mes_block img:not([data-al-lazy])').forEach((img) => {
@@ -1001,15 +1004,19 @@ function applyImages() {
             }
         });
     }
-    if (wantFrame) {
-        document.querySelectorAll('#chat .mes_block iframe:not([data-al-lazy])').forEach((frame) => {
-            frame.dataset.alLazy = '1';
-            if (!frame.hasAttribute('loading')) {
-                frame.setAttribute('loading', 'lazy');
-                frame.dataset.alLoading = '1';
-            }
-        });
-    }
+}
+
+/** HTML/iframe 消息永远不参与虚拟化：content-visibility 可能推迟 iframe 的首帧与布局 */
+function markHtmlMessages() {
+    const chat = chatEl();
+    if (!chat) return;
+    chat.querySelectorAll('.mes.al-html').forEach((mes) => {
+        if (!mes.querySelector('iframe')) mes.classList.remove('al-html');
+    });
+    chat.querySelectorAll('.mes_block iframe').forEach((frame) => {
+        const mes = frame.closest && frame.closest('.mes');
+        if (mes) mes.classList.add('al-html');
+    });
 }
 
 /* ------------------------------------------------------------------ */
@@ -2006,7 +2013,6 @@ function buildPanel() {
                 ${rowToggle('al-fadeskip', '生成时临时关闭流式淡入', 'ST 的淡入每个 tick 都要整条消息重新分词 + morphdom；长消息时关掉可明显减负（生成结束自动还原）', 'streamFadeSkip')}
                 ${rowToggle('al-smoothskip', '生成时临时关闭平滑流式', 'ST 1.19 的平滑流式会在每个流式分片之间 await 人工延迟，标点更久；关掉只影响生成时的吐字节奏，结束自动还原', 'smoothStreamSkip')}
                 ${rowToggle('al-lazy', '图片懒加载', '聊天内图片改为 lazy + async 解码', 'lazyImg')}
-                ${rowToggle('al-lazyframe', 'iframe 懒加载', '消息里的网页/视频卡片延迟加载', 'lazyFrame')}
                 ${rowToggle('al-willchange', '清理 will-change', '回收被主题滥用的 GPU 图层，降低移动端内存压力', 'willChange')}
                 ${rowToggle('al-scrollblur', '滚动时临时关模糊', '滚动时每帧都要重新采样背景，低配机收益最大；停手 160ms 自动恢复（会有一瞬视觉跳变）', 'scrollBlur')}
                 ${rowToggle('al-killblur', '关闭毛玻璃 / 滤镜', 'backdrop-filter 是掉帧第一大户；ST「快速 UI」开着时 Chrome 系已全局去掉，Safari 的 -webkit- 前缀仍可能需要本项', 'killBlur')}
