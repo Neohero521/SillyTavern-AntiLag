@@ -1,5 +1,5 @@
 /**
- * AntiLag 流畅优化 v1.13.0 —— SillyTavern 扩展
+ * AntiLag 流畅优化 v1.14.0 —— SillyTavern 扩展
  *
  * 设计原则：
  * 1) 默认「轻度」模式视觉零改动，只做不改变观感的减负；
@@ -10,7 +10,7 @@
  */
 
 const MODULE_NAME = 'antilag';
-const VERSION = '1.13.0';
+const VERSION = '1.14.0';
 
 /** 三档预设（只描述开关，不包含阈值） */
 const PRESETS = {
@@ -216,6 +216,10 @@ const state = {
     codeKeyHandler: null,
     frontVirtualMes: new Map(),
     frontEscCache: null,
+    visualLinesCache: null,
+    fenceCache: new Map(),
+    imgMode: '',
+    imgTotal: -1,
     iframeStarts: new Map(),
     iframeLastMs: 0,
     iframeMaxMs: 0,
@@ -1009,8 +1013,21 @@ function clearImages() {
 
 function applyImages() {
     // 暂停/禁用时扫描仍可能被其它事件触发，这里必须一起收掉，避免「暂停了还在加属性」
-    if (!isOn()) { clearImages(); return; }
+    if (!isOn()) {
+        if (!state.imgMode) return;
+        state.imgMode = '';
+        state.imgTotal = -1;
+        clearImages();
+        return;
+    }
     const wantImg = eff('lazyImg');
+    const mode = wantImg ? '1' : '0';
+    const chat = chatEl();
+    const total = chat ? chat.getElementsByTagName('img').length : 0;
+    // 没有新增/删除图片时，不再每次 sweep 都全量 querySelectorAll；切模式会强制重扫
+    if (state.imgMode === mode && state.imgTotal === total) return;
+    state.imgMode = mode;
+    state.imgTotal = total;
     // iframe 是酒馆助手/角色卡 HTML 的实时画布：绝不加 loading=lazy，
     // 否则 iframe 可能一直不启动、不渲染，表现为“HTML 空白/只有代码块”。
     // 同时回收旧版本可能已经写上的属性，恢复原生加载。
@@ -1104,20 +1121,45 @@ function codeTokenType(token, index, source) {
     return '';
 }
 
+function pushCodeLine(rows, line) {
+    if (line.length <= CODE_LINE_MAX) {
+        rows.push(line);
+        return;
+    }
+    for (let at = 0; at < line.length; at += CODE_LINE_MAX) {
+        rows.push(line.slice(at, at + CODE_LINE_MAX));
+    }
+}
+
 function codeVisualLines(code) {
     // 超长单行（压缩后的前端代码常见）按 2000 字切段，避免“一行 2.69M”
     // 又把浏览器顶回超长文本节点的问题；复制时仍用 rec.code，原文不变。
     const rows = [];
-    String(code == null ? '' : code).replace(/\r\n?/g, '\n').split('\n').forEach((line) => {
-        if (line.length <= CODE_LINE_MAX) {
-            rows.push(line);
-            return;
-        }
-        for (let at = 0; at < line.length; at += CODE_LINE_MAX) {
-            rows.push(line.slice(at, at + CODE_LINE_MAX));
-        }
-    });
+    String(code == null ? '' : code).replace(/\r\n?/g, '\n').split('\n').forEach((line) => pushCodeLine(rows, line));
     return rows;
+}
+
+/** 流式代码的增量行索引：新代码是旧代码前缀时，只重新处理最后一行 + 新增部分。
+ * 避免每个 token 都对 2M 代码做一次完整 split，插件自身不再 O(n²)。 */
+function visualLinesFor(rec) {
+    const code = String(rec.code == null ? '' : rec.code);
+    const cache = state.visualLinesCache;
+    if (cache && cache.code === code && (rec.streamKey === undefined || cache.streamKey === rec.streamKey)) {
+        return cache.lines;
+    }
+    if (cache && rec.streamKey && cache.streamKey === rec.streamKey && code.startsWith(cache.code) && cache.lines.length) {
+        const appended = code.slice(cache.code.length);
+        if (!appended) return cache.lines;
+        const rows = cache.lines.slice(0, -1);
+        const parts = appended.replace(/\r\n?/g, '\n').split('\n');
+        pushCodeLine(rows, cache.lines[cache.lines.length - 1] + parts[0]);
+        for (let i = 1; i < parts.length; i++) pushCodeLine(rows, parts[i]);
+        state.visualLinesCache = { streamKey: rec.streamKey, code, lines: rows };
+        return rows;
+    }
+    const lines = codeVisualLines(code);
+    state.visualLinesCache = { streamKey: rec.streamKey, code, lines };
+    return lines;
 }
 
 function highlightCodeLine(line) {
@@ -1168,7 +1210,7 @@ function hydrateCodeView(pre) {
         pre.textContent = '代码数据已释放，请刷新聊天';
         return;
     }
-    const lines = codeVisualLines(rec.code);
+    const lines = visualLinesFor(rec);
     if (!lines.length) return;
     const top = document.createElement('div');
     const body = document.createElement('div');
@@ -1544,13 +1586,32 @@ function encodeHugeCodeFences(mes, context) {
     const keys = [];
     state.codeMesKeys.set(String(mesId), keys);
 
-    const matches = [...mes.matchAll(FENCE_RE)];
+    // 同一消息同一阈值重复渲染时复用围栏索引；只缓存偏移，不复制 2M 代码正文。
+    const cache = state.fenceCache.get(String(mesId));
+    let matches;
+    if (cache && cache.raw === mes && cache.threshold === threshold && cache.totalThreshold === totalThreshold) {
+        matches = cache.matches;
+    } else {
+        matches = [];
+        for (const m of mes.matchAll(FENCE_RE)) {
+            const bodyStart = m.index + m[1].length + m[2].length + m[3].length + m[4].length + 1;
+            matches.push({
+                index: m.index,
+                len: m[0].length,
+                prefix: m[1] + m[2],
+                bodyStart,
+                bodyEnd: bodyStart + m[5].length,
+                lang: m[4],
+                chars: m[5].length,
+            });
+        }
+        state.fenceCache.set(String(mesId), { raw: mes, threshold, totalThreshold, matches });
+    }
     let total = 0;
     let max = 0;
     for (const m of matches) {
-        const chars = m[5].length;
-        total += chars;
-        if (chars > max) max = chars;
+        total += m.chars;
+        if (m.chars > max) max = m.chars;
     }
     // 整条消息代码总量过大时，即使每一块都不大，也全部走快速直出；否则只处理单块超阈值的
     const deferAll = totalThreshold > 0 && total >= totalThreshold;
@@ -1562,19 +1623,19 @@ function encodeHugeCodeFences(mes, context) {
     let output = '';
     const tokens = new Map();
     for (const m of matches) {
-        const body = m[5];
-        const chars = body.length;
+        const body = mes.slice(m.bodyStart, m.bodyEnd);
+        const chars = m.chars;
         if (!deferAll && chars < threshold) continue;
         index++;
         state.codeSeq++;
         const key = `alc${state.codeSeq}`;
         const token = `ALCD${nonce}${index}END`;
-        const rec = { key, code: body, lang: codeLang(m[4]), chars, frontend: isFrontendCode(body), streamKey: `${mesId}:${index}` };
+        const rec = { key, code: body, lang: codeLang(m.lang), chars, frontend: isFrontendCode(body), streamKey: `${mesId}:${index}` };
         state.codeBlocks.set(key, rec);
         keys.push(key);
         tokens.set(token, rec);
-        output += mes.slice(last, m.index) + `${m[1]}${m[2]}\n${token}\n\n`;
-        last = m.index + m[0].length;
+        output += mes.slice(last, m.index) + `${m.prefix}\n${token}\n\n`;
+        last = m.index + m.len;
     }
     output += mes.slice(last);
 
@@ -1745,6 +1806,8 @@ function restoreDeferredCode() {
     state.codeHasViews = false;
     state.frontVirtualMes.clear();
     state.frontEscCache = null;
+    state.visualLinesCache = null;
+    state.fenceCache.clear();
     clearFrontHandoff();
     cleanupCodeViews();
 }
@@ -2875,6 +2938,8 @@ function clearCodeStore() {
     state.codePending = null;
     state.frontVirtualMes.clear();
     state.frontEscCache = null;
+    state.visualLinesCache = null;
+    state.fenceCache.clear();
 }
 
 /* ------------------------------------------------------------------ */
@@ -3040,6 +3105,8 @@ function registerEvents() {
         clearTimeout(state.chatLoadTimer);
         state.chatLoadTimer = 0;
         state.codeScanDone = false;
+        state.imgMode = '';
+        state.imgTotal = -1;
         clearCodeStore();
         applyAll();
         scheduleCodeHydration();
