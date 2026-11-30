@@ -1,5 +1,5 @@
 /**
- * AntiLag 流畅优化 v1.14.0 —— SillyTavern 扩展
+ * AntiLag 流畅优化 v1.15.0 —— SillyTavern 扩展
  *
  * 设计原则：
  * 1) 默认「轻度」模式视觉零改动，只做不改变观感的减负；
@@ -10,7 +10,7 @@
  */
 
 const MODULE_NAME = 'antilag';
-const VERSION = '1.14.0';
+const VERSION = '1.15.0';
 
 /** 三档预设（只描述开关，不包含阈值） */
 const PRESETS = {
@@ -220,6 +220,12 @@ const state = {
     fenceCache: new Map(),
     imgMode: '',
     imgTotal: -1,
+    hljsPatch: null,
+    hljsTimer: 0,
+    hljsHits: 0,
+    hljsMisses: 0,
+    htmlFrames: -1,
+    htmlMarked: -1,
     iframeStarts: new Map(),
     iframeLastMs: 0,
     iframeMaxMs: 0,
@@ -1054,6 +1060,13 @@ function applyImages() {
 function markHtmlMessages() {
     const chat = chatEl();
     if (!chat) return;
+    // 热点函数：热区每次滚动都会走到这里。iframe 数量与已标记数量都没变时
+    // 直接返回，避免在几百条消息里反复 querySelectorAll('iframe')
+    const frames = chat.getElementsByTagName('iframe').length;
+    const marked = chat.getElementsByClassName('al-html').length;
+    if (frames === state.htmlFrames && marked === state.htmlMarked) return;
+    state.htmlFrames = frames;
+    state.htmlMarked = marked;
     chat.querySelectorAll('.mes.al-html').forEach((mes) => {
         if (!mes.querySelector('iframe')) mes.classList.remove('al-html');
     });
@@ -1061,6 +1074,7 @@ function markHtmlMessages() {
         const mes = frame.closest && frame.closest('.mes');
         if (mes) mes.classList.add('al-html');
     });
+    state.htmlMarked = chat.getElementsByClassName('al-html').length;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2556,6 +2570,8 @@ function collectDiagnostics() {
         iframePending: state.iframeStarts ? state.iframeStarts.size : 0,
         jsrOn, jsrStreaming: Boolean(jsrRender && jsrRender.allow_streaming),
         htmlPassthrough: Boolean(state.s && state.s.htmlPassthrough),
+        hljsHits: state.hljsHits,
+        hljsMisses: state.hljsMisses,
         codeCount, codeChars,
         nativeTrunc, stStreamFps, smoothStreaming, reducedMotion, autoFix, input,
         loadMs: state.chatLoadMs, loadCount: state.chatLoadCount, tps: state.tps,
@@ -2597,6 +2613,7 @@ function renderDiagnostics() {
             d.iframeMaxMs > 2000 ? 'bad' : (d.iframePending > 0 ? 'warn' : 'ok')],
         ['前端接管补发', state.frontHandoffTimers.size ? `等待 ${state.frontHandoffTimers.size} 个` : (state.frontHandoffRetries ? `已补发 ${state.frontHandoffRetries} 次` : '无'), state.frontHandoffTimers.size ? 'warn' : 'ok'],
         ['前端直通', d.htmlPassthrough ? '开（AntiLag 不碰前端代码）' : '关（会接管流式代码块）', d.htmlPassthrough ? 'ok' : 'warn'],
+        ['高亮缓存', d.hljsHits || d.hljsMisses ? `命中 ${d.hljsHits} / 重算 ${d.hljsMisses}` : '等待调用', (d.hljsHits > 0) ? 'ok' : 'ok'],
         ['ST 逐条 token 计数', d.tokenCounter ? '开（生成/滑动时分词）' : '关', (d.tokenCounter && (d.chatLen || 0) > 200) ? 'warn' : 'ok'],
         ['输入延迟 10s', d.input.max ? `最大 ${Math.round(d.input.max)}ms` : '无慢事件', d.input.max > 200 ? 'bad' : (d.input.max > 100 ? 'warn' : 'ok')],
         ['DOM 节点', String(d.nodes), d.nodes > 4000 ? 'warn' : 'ok'],
@@ -2915,6 +2932,82 @@ function disableBoost() {
     toast('info', '帧率已恢复，已退出临时极速模式');
 }
 
+/** ST 的 lib.js 会把 highlight.js 挂到 window.hljs；addCopyToCodeBlocks()
+ * 每次消息更新都会对每个 pre code 调 highlightElement()。这里只加一层
+ * 结果缓存：同一段代码 + 同一语言重复渲染时直接复用上次的高亮 HTML，
+ * 不再让 highlight.js 重新分词、生成几万个 span。不改变任何显示。 */
+function removeHljsCache() {
+    if (state.hljsTimer) { clearTimeout(state.hljsTimer); state.hljsTimer = 0; }
+    if (state.hljsPatch && window.hljs && typeof window.hljs.highlightElement === 'function') {
+        // 只有当前仍是 AntiLag 的包装才还原；若别的扩展在我们之后又包了一层，不要覆盖它
+        if (window.hljs.highlightElement === state.hljsPatch.patched) {
+            try { window.hljs.highlightElement = state.hljsPatch.orig; } catch (err) { /* 忽略 */ }
+        }
+    }
+    state.hljsPatch = null;
+}
+
+function installHljsCache() {
+    if (state.disposed) return;
+    const h = window.hljs;
+    if (!h || typeof h.highlightElement !== 'function') {
+        if (!state.hljsTimer) {
+            state.hljsTimer = setTimeout(() => { state.hljsTimer = 0; installHljsCache(); }, 1000);
+        }
+        return;
+    }
+    if (h.highlightElement.__alHljs) return;
+    const orig = h.highlightElement;
+    const cache = new Map();
+    let cacheChars = 0;
+    const limitChars = 2_000_000;
+    const limitEntries = 240;
+    const evict = () => {
+        while (cache.size > limitEntries || cacheChars > limitChars) {
+            const first = cache.keys().next();
+            if (first.done) break;
+            const entry = cache.get(first.value);
+            cacheChars -= entry.length;
+            cache.delete(first.value);
+        }
+    };
+    const patched = function (element, options) {
+        try {
+            if (!element || element.nodeType !== 1 || (element.classList && element.classList.contains('no-highlight'))) {
+                return orig.call(h, element, options);
+            }
+            const code = element.textContent || '';
+            if (code.length > 50000) return orig.call(h, element, options);
+            const key = `${element.className || ''}\u0000${code}`;
+            const hit = cache.get(key);
+            if (hit !== undefined) {
+                element.innerHTML = hit;
+                element.classList.add('hljs');
+                state.hljsHits++;
+                return undefined;
+            }
+            const result = orig.call(h, element, options);
+            const html = element.innerHTML;
+            if (html && html.length <= 80000) {
+                cache.set(key, html);
+                cacheChars += html.length;
+                state.hljsMisses++;
+                evict();
+            }
+            return result;
+        } catch (err) {
+            return orig.call(h, element, options);
+        }
+    };
+    patched.__alHljs = true;
+    try {
+        h.highlightElement = patched;
+        state.hljsPatch = { orig, patched };
+    } catch (err) {
+        state.hljsPatch = null;
+    }
+}
+
 /** 注册 ST 的 MessageFormatter 钩子：在 Showdown 前截走超大代码，避免每次渲染都重啃 */
 function registerCodeFormatterHooks() {
     if (state.codeFormatterHooked || state.disposed) return;
@@ -3065,13 +3158,14 @@ function registerEvents() {
         // 初始化早期 getContext/powerUser 可能还没就绪，这里补一次应用
         applyAll();
         registerCodeFormatterHooks();
+        installHljsCache();
         mountUi();
         observeChat();
         hookScrollIdle();
         registerEvents();
         startInputTiming();
     });
-    on('APP_INITIALIZED', () => { applyAll(); registerCodeFormatterHooks(); mountUi(); registerEvents(); });
+    on('APP_INITIALIZED', () => { applyAll(); registerCodeFormatterHooks(); installHljsCache(); mountUi(); registerEvents(); });
     on('CHAT_LOADED', () => {
         // 这个事件在 printMessages 之前触发：从这里开始计时，才能覆盖真正的解析+渲染
         state.chatLoading = true;
@@ -3089,6 +3183,8 @@ function registerEvents() {
         }, 8000);
     });
     on('CHAT_CHANGED', () => {
+        state.htmlFrames = -1;
+        state.htmlMarked = -1;
         state.trimExpanded = false;
         state.trimSig = '';
         state.clipSig = '';
@@ -3198,6 +3294,7 @@ function init() {
         if (state.s.smoothApplied) restoreSmoothStreamSkip();
         applyAll();
         registerCodeFormatterHooks();
+        installHljsCache();
         scheduleCodeHydration();
         // 保存过「借用 ST 原生分页」时，ST 首屏可能还按旧值渲染，补一次重渲染
         if (state.s.nativeLimit) rerenderChatSoon();
@@ -3236,6 +3333,7 @@ export function onDisable() {
     pauseObserver();
     stopFpsLoop();
     stopPerfObservers();
+    removeHljsCache();
     if (state.tickTimer) { clearInterval(state.tickTimer); state.tickTimer = 0; }
     return Promise.resolve();
 }
@@ -3251,6 +3349,7 @@ export function onEnable() {
     save();
     applyAll();
     registerCodeFormatterHooks();
+    installHljsCache();
     mountUi();
     observeChat();
     hookScrollIdle();
@@ -3279,6 +3378,7 @@ export function onCleanUp() {
     try { restoreNativeLimit(); } catch (err) { /* 忽略 */ }
     try { restoreStreamFadeSkip(); } catch (err) { /* 忽略 */ }
     try { restoreSmoothStreamSkip(); } catch (err) { /* 忽略 */ }
+    try { removeHljsCache(); } catch (err) { /* 忽略 */ }
     if (state.tickTimer) { clearInterval(state.tickTimer); state.tickTimer = 0; }
     if (state.chatLoadTimer) { clearTimeout(state.chatLoadTimer); state.chatLoadTimer = 0; }
     stopFpsLoop();

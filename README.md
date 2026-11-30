@@ -158,6 +158,26 @@ v1.7.8 对超大前端代码走“快速交接”：在 AFTER_REGEX 把代码截
 
 ---
 
+## v1.15.0 做了什么：高亮结果缓存 + iframe 标记早退
+
+这一轮继续对照 SillyTavern `release`（1.19.1，`82b64a4`）的渲染链路，找“同一次结果被反复计算”的地方。没有新增视觉开关，也没有接管前端。
+
+源码里确认的两点：
+
+- `public/lib.js` 会把 `highlight.js` 挂到 `window.hljs`；`public/script.js` 的 `addCopyToCodeBlocks()` 对消息里每个 `pre code` 调 `hljs.highlightElement()`，而 `updateMessageBlock()` 在流式 tick、重渲染、翻页时都会再次调用它。代码块文本没变时，highlight.js 仍然会重新分词、重新生成整段 span。
+- `applyHotZone()` 每次滚动/消息变化都会调 `markHtmlMessages()`，后者对 `#chat` 全量查 `.mes.al-html` 和 `.mes_block iframe`。iframe 数量没变时，这一轮扫描没有产生任何新信息。
+
+v1.15 的改动：
+
+- **hljs 高亮结果缓存**：包装 `window.hljs.highlightElement`，用“语言 class + 代码文本”做 key，命中时直接复用上次的高亮 HTML，并补回 `hljs` class；未命中才走原生 highlight.js。缓存上限 240 条 / 2,000,000 字符，超出按 FIFO 淘汰，不会把长聊天的代码副本无限堆在内存里。
+- **流式代码块也受益**：代码块已经闭合、后面还在继续输出正文时，每个流式 tick 都会重建 `.mes_text`；代码文本不变，第二次开始直接命中缓存，不再反复高亮同一段代码。
+- **不改显示结果**：缓存里存的就是 highlight.js 自己生成的 HTML，颜色、span 结构、copy 按钮位置都不变；超过 50,000 字符的代码不缓存，避免大对象复制。
+- **iframe 标记早退**：`markHtmlMessages()` 先比较当前 iframe 数量与已标记 `.al-html` 数量，两者都没变就直接返回；滚动、热区刷新不再反复全量查 iframe。
+- **生命周期干净**：禁用/清理时把 `window.hljs.highlightElement` 还原成原生函数并释放缓存；重新启用时再安装，避免热重载后旧闭包一直挂着。
+- **体检新增「高亮缓存」**：显示命中/重算次数，能直接看出缓存有没有真正工作。
+
+---
+
 ## v1.14.0 做了什么：算法层再压一层，插件自己不再 O(n²)
 
 这一轮重新拉了 SillyTavern `release`（1.19.1，`82b64a4`）的 `script.js`、`tokenizers.js`、`RossAscends-mods.js`、`extensions/regex/engine.js`，重点不是前端，而是“酒馆和插件各自在重复算什么”。
@@ -513,6 +533,7 @@ antilag/
 
 ## 版本
 
+- **v1.15.0**：算法层优化——hljs 高亮结果缓存、iframe 标记早退；禁用/清理还原 hljs，缓存有上限；前端仍保持直通。
 - **v1.14.0**：算法层优化——可视行增量索引、围栏索引缓存、图片扫描早退；缓存随聊天切换释放；前端仍保持直通。
 - **v1.13.0**：新增「前端界面直通」并默认开启；含 `<html>/<head>/<body>` 的消息完全交给 ST + 酒馆助手，AntiLag 不 token 化、不做可视行、不改 iframe；切回直通时立即还原已有可视行；体检显示直通状态。
 - **v1.12.0**：生成结束后的前端交接增加 iframe 存在性检查与最多两次延迟补发；切聊天/停用撤销补发定时器；体检新增「前端接管补发」。
