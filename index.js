@@ -1,5 +1,5 @@
 /**
- * AntiLag 流畅优化 v1.16.0 —— SillyTavern 扩展
+ * AntiLag 流畅优化 v1.17.0 —— SillyTavern 扩展
  *
  * 设计原则：
  * 1) 默认「轻度」模式视觉零改动，只做不改变观感的减负；
@@ -10,7 +10,7 @@
  */
 
 const MODULE_NAME = 'antilag';
-const VERSION = '1.16.0';
+const VERSION = '1.17.0';
 
 /** 三档预设（只描述开关，不包含阈值） */
 const PRESETS = {
@@ -229,6 +229,7 @@ const state = {
     htmlMarked: -1,
     charCounters: null,
     charCountersAt: 0,
+    clipApplied: false,
     iframeStarts: new Map(),
     iframeLastMs: 0,
     iframeMaxMs: 0,
@@ -1000,6 +1001,7 @@ function clearStructural() {
     state.trimExpanded = false;
     state.clipSig = '';
     state.clipDirty = true;
+    state.clipApplied = false;
 }
 
 /** 撤销我们自己加在媒体上的懒加载属性；原本就有 loading/decoding 的不动 */
@@ -1978,7 +1980,8 @@ function applyTrim() {
     const keep = s.trimKeep;
 
     if (!active) {
-        // 未启用时不做全量扫描：只有真的存在折叠残留时才清理
+        // 已经是 off 且上次清理过：直接返回，不再每次 applyAll 都 querySelector 整个聊天
+        if (state.trimSig === 'off') return;
         const dirty = chat.querySelector('.mes.al-trim, .al-trim-note');
         if (!dirty) { state.trimSig = 'off'; return; }
         state.trimSig = 'off';
@@ -2030,13 +2033,15 @@ function applyClip() {
     const chat = chatEl();
     if (!chat) return;
     if (!isOn() || !state.s.clipLong) {
-        // 关掉时只在确实有残留折叠时才清理，避免每次扫描都全量 query
+        // 关掉且没有残留时直接返回；否则每次 applyAll 都会全量查一遍聊天 DOM
+        if (state.clipSig === 'off' && !state.clipApplied) return;
         if (chat.querySelector('.mes.al-clip, .al-clip-btn, .mes[data-al-expanded]')) {
             chat.querySelectorAll('.mes.al-clip').forEach((el) => el.classList.remove('al-clip'));
             chat.querySelectorAll('.al-clip-btn').forEach((el) => el.remove());
             chat.querySelectorAll('.mes[data-al-expanded]').forEach((el) => { delete el.dataset.alExpanded; });
         }
-        state.clipSig = '';
+        state.clipApplied = false;
+        state.clipSig = 'off';
         state.clipDirty = true;
         return;
     }
@@ -2087,6 +2092,7 @@ function applyClip() {
 
     state.clipSig = sig;
     state.clipDirty = false;
+    state.clipApplied = Boolean(chat.querySelector('.mes.al-clip, .al-clip-btn'));
 }
 
 const scheduleSweep = (() => {
@@ -3219,6 +3225,7 @@ function registerEvents() {
         state.trimSig = '';
         state.clipSig = '';
         state.clipDirty = true;
+        state.clipApplied = false;
         state.lastGenLt = 0;
         state.tps = 0;
         state.lastRenderMs = 0;
