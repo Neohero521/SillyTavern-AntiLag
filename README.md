@@ -158,6 +158,29 @@ v1.7.8 对超大前端代码走“快速交接”：在 AFTER_REGEX 把代码截
 
 ---
 
+## v1.16.0 做了什么：插件自己的全量扫描再降一层
+
+这一轮同时读了 SillyTavern `release`（1.19.1，`82b64a4`）和 `JS-Slash-Runner`（`fed115b`）的渲染/事件代码。重点不是再加视觉项，而是把 AntiLag 自己在每条消息事件里做的“全文档属性扫描”和“面板控件重赋值”拿掉。
+
+源码里确认的点：
+
+- ST 的 `RossAscends-mods.js` 用 `document.querySelectorAll('[data-token-counter]')` 统计角色字段 token；AntiLag 的 `syncCharacterTokenGuard()` 以前也用同一个属性选择器扫整个文档，而且默认 `charTokenSkip=true`，所以每次 `applyAll()` 都会在长聊天 DOM 上做一次全文档遍历。
+- `syncPanel()` 每次 `applyAll()` 都会对约 60 个面板控件做 `querySelector` + 赋值；但面板关着时用户根本看不到这些变化，纯属消息事件里的隐形开销。
+- JSR 的 `useBetterMessageToLoad` 使用 ST 原生 `power_user.chat_truncation` 做“只渲染 N 条”，和 AntiLag 的「借用 ST 原生分页」是同一套机制；AntiLag 检测到原生分页时不虚拟化、不折叠，仍然成立。
+- JSR 的 `collapseCodeBlock` 在 `chatLoaded` 时对 `#chat pre` 全量遍历；AntiLag 不改它的 DOM，也不抢它的 `pre`，避免两套折叠互相拆台。
+
+v1.16 的改动：
+
+- **角色 token 计数节点缓存**：首次查询后缓存这一小批 `[data-token-counter]` / `[data-al-token-skip]` 节点，后续 `applyAll` 只遍历这十几个节点，不再对整个文档做属性选择器扫描；节点被替换（`isConnected=false`）时自动重建。
+- **空缓存重试有上限**：启动早期节点还没建好时，最多每 2 秒重扫一次，不会每个事件都重复扫描。
+- **面板关闭时不同步控件**：`syncPanel()` 先判断扩展抽屉是否真的打开；关着就只更新徽标，不再给 60 多个控件赋值。面板打开后仍由 5 秒体检刷新和用户操作保持同步。
+- **角色切换时清缓存**：角色编辑器标题变化时主动失效缓存，避免角色切换后还拿旧节点。
+- **卸载时全量还原**：`restoreCharTokenCounters()` 不依赖缓存，确保所有被跳过的 token 计数都能恢复。
+
+这一版没有改消息内容、代码块、iframe 或酒馆助手的渲染路径；只是把插件自身的重复扫描移出高频事件。
+
+---
+
 ## v1.15.0 做了什么：高亮结果缓存 + iframe 标记早退
 
 这一轮继续对照 SillyTavern `release`（1.19.1，`82b64a4`）的渲染链路，找“同一次结果被反复计算”的地方。没有新增视觉开关，也没有接管前端。
@@ -533,6 +556,7 @@ antilag/
 
 ## 版本
 
+- **v1.16.0**：插件自身扫描降载——角色 token 计数节点缓存、面板关闭时跳过控件同步；卸载仍全量还原。
 - **v1.15.0**：算法层优化——hljs 高亮结果缓存、iframe 标记早退；禁用/清理还原 hljs，缓存有上限；前端仍保持直通。
 - **v1.14.0**：算法层优化——可视行增量索引、围栏索引缓存、图片扫描早退；缓存随聊天切换释放；前端仍保持直通。
 - **v1.13.0**：新增「前端界面直通」并默认开启；含 `<html>/<head>/<body>` 的消息完全交给 ST + 酒馆助手，AntiLag 不 token 化、不做可视行、不改 iframe；切回直通时立即还原已有可视行；体检显示直通状态。

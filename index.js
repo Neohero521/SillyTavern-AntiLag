@@ -1,5 +1,5 @@
 /**
- * AntiLag 流畅优化 v1.15.0 —— SillyTavern 扩展
+ * AntiLag 流畅优化 v1.16.0 —— SillyTavern 扩展
  *
  * 设计原则：
  * 1) 默认「轻度」模式视觉零改动，只做不改变观感的减负；
@@ -10,7 +10,7 @@
  */
 
 const MODULE_NAME = 'antilag';
-const VERSION = '1.15.0';
+const VERSION = '1.16.0';
 
 /** 三档预设（只描述开关，不包含阈值） */
 const PRESETS = {
@@ -227,6 +227,8 @@ const state = {
     hljsMisses: 0,
     htmlFrames: -1,
     htmlMarked: -1,
+    charCounters: null,
+    charCountersAt: 0,
     iframeStarts: new Map(),
     iframeLastMs: 0,
     iframeMaxMs: 0,
@@ -1853,14 +1855,34 @@ function restoreCharTokenCounter(counter) {
     counter.title = '';
 }
 
+function charTokenCounters() {
+    const now = Date.now();
+    const cached = state.charCounters;
+    if (cached && (cached.length || now - state.charCountersAt < 2000)) {
+        let alive = true;
+        for (let i = 0; i < cached.length; i++) {
+            if (!cached[i] || !cached[i].isConnected) { alive = false; break; }
+        }
+        if (alive) return cached;
+    }
+    // 角色编辑器的 token 计数节点是固定的一小批；缓存后不再每次 applyAll
+    // 都对整个文档做属性选择器扫描（长聊天 DOM 很大时这是纯浪费）
+    state.charCounters = Array.prototype.slice.call(
+        document.querySelectorAll('[data-token-counter], [data-al-token-skip="1"]'),
+    );
+    state.charCountersAt = now;
+    return state.charCounters;
+}
+
 function restoreCharTokenCounters() {
+    // 卸载/还原必须用全量查询，不能依赖可能还没来得及建立的角色计数缓存
     document.querySelectorAll('[data-al-token-skip="1"]').forEach(restoreCharTokenCounter);
 }
 
 function syncCharacterTokenGuard() {
     const active = Boolean(state.s && isOn() && state.s.charTokenSkip);
     const threshold = Number(state.s && state.s.charTokenSkipChars) || 20000;
-    document.querySelectorAll('[data-token-counter], [data-al-token-skip="1"]').forEach((counter) => {
+    charTokenCounters().forEach((counter) => {
         if (!counter) return;
         if (!active) { restoreCharTokenCounter(counter); return; }
         const id = counter.dataset.tokenCounter || counter.dataset.alTokenCounter;
@@ -1896,6 +1918,8 @@ function bindCharacterTokenGuard() {
     if (tab && !state.charGuardObserver) {
         state.charGuardObserver = new MutationObserver(() => {
             // 选中角色变化会先改这个标题，ST 的 token 统计有 500ms 防抖，这里要抢在它前面
+            state.charCounters = null;
+            state.charCountersAt = 0;
             syncCharacterTokenGuard();
         });
         state.charGuardObserver.observe(tab, { childList: true, subtree: true });
@@ -2393,6 +2417,8 @@ function bindPanel() {
 function syncPanel() {
     const el = state.panelEl;
     if (!el || !state.s) return;
+    // 面板关着时不需要把 60 多个控件重新赋值；消息事件很频繁，这里是插件自己的隐形开销
+    if (!panelVisible()) { updateBadge(); return; }
     TOGGLES.forEach(([id, key]) => {
         const input = el.querySelector('#' + id);
         if (!input) return;
@@ -3369,6 +3395,8 @@ export function onEnable() {
 /** 生命周期钩子：更新/删除前清理残留（manifest.hooks.clean） */
 export function onCleanUp() {
     try { unbindCharacterTokenGuard(); } catch (err) { /* 忽略 */ }
+    state.charCounters = null;
+    state.charCountersAt = 0;
     state.disposed = true;
     try { restoreDeferredCode(); } catch (err) { /* 忽略 */ }
     if (state.codeClickTarget && state.codeClickHandler) {
