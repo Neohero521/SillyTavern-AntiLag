@@ -1,5 +1,5 @@
 /**
- * AntiLag 流畅优化 v1.17.0 —— SillyTavern 扩展
+ * AntiLag 流畅优化 v1.18.0 —— SillyTavern 扩展
  *
  * 设计原则：
  * 1) 默认「轻度」模式视觉零改动，只做不改变观感的减负；
@@ -10,7 +10,7 @@
  */
 
 const MODULE_NAME = 'antilag';
-const VERSION = '1.17.0';
+const VERSION = '1.18.0';
 
 /** 三档预设（只描述开关，不包含阈值） */
 const PRESETS = {
@@ -89,7 +89,8 @@ const DEFAULTS = {
     fpsThreshold: 28,
     longTaskMs: 150,
 
-    notify: true,
+    notify: false,
+    notifyMigrated: false,
     pausedUntil: 0,
 };
 
@@ -230,6 +231,8 @@ const state = {
     charCounters: null,
     charCountersAt: 0,
     clipApplied: false,
+    lastToastKey: '',
+    lastToastAt: 0,
     iframeStarts: new Map(),
     iframeLastMs: 0,
     iframeMaxMs: 0,
@@ -274,6 +277,13 @@ function toast(kind, msg) {
     const t = window.toastr;
     try {
         if (t && typeof t[kind] === 'function') {
+            // 同一类提示 8 秒内不重复；不同提示也至少隔 2 秒，避免连续弹窗
+            const now = Date.now();
+            const key = `${kind}:${msg}`;
+            if (key === state.lastToastKey && now - state.lastToastAt < 8000) return;
+            if (now - state.lastToastAt < 2000) return;
+            state.lastToastKey = key;
+            state.lastToastAt = now;
             t[kind](msg, 'AntiLag');
             return;
         }
@@ -527,6 +537,14 @@ function loadSettings() {
     const store = settingsStore();
     const incoming = (store[MODULE_NAME] && typeof store[MODULE_NAME] === 'object') ? store[MODULE_NAME] : {};
     const s = Object.assign({}, DEFAULTS, incoming);
+    let notifyMigrated = false;
+
+    // 老版本默认会弹「掉帧/恢复」提示；这里一次性迁移为静默，用户仍可在面板手动打开
+    if (!s.notifyMigrated) {
+        s.notify = false;
+        s.notifyMigrated = true;
+        notifyMigrated = true;
+    }
 
     s.virtualizeMin = clamp(parseInt(s.virtualizeMin, 10) || DEFAULTS.virtualizeMin, 30, 500);
     s.trimKeep = clamp(parseInt(s.trimKeep, 10) || DEFAULTS.trimKeep, 10, 3000);
@@ -561,6 +579,7 @@ function loadSettings() {
 
     store[MODULE_NAME] = s;
     state.s = s;
+    if (notifyMigrated) save();
 }
 
 /* ------------------------------------------------------------------ */
@@ -2251,7 +2270,7 @@ function buildPanel() {
                 ${rowToggle('al-auto', '自动降级', '连续掉帧时临时升级到极速视觉，恢复后自动退出', 'autoDetect')}
                 ${rowNumber('al-fps', '掉帧阈值', '连续 3 秒低于该帧率才触发自动降级', s.fpsThreshold, 'FPS', 10, 60, 5)}
                 ${rowNumber('al-long', '长任务阈值', '体检里超过该时长的主线程任务标红', s.longTaskMs, 'ms', 50, 3000, 50)}
-                ${rowToggle('al-notify', '状态提示', '临时升级、暂停等动作弹出轻提示', 'notify')}
+                ${rowToggle('al-notify', '状态提示（默认关）', '只有手动操作才弹提示；自动降级/恢复始终保持静默', 'notify')}
                 <div class="al-row">
                     <div class="al-row-text">
                         <label>暂停优化</label>
@@ -2955,14 +2974,14 @@ function enableBoost() {
     if (state.boost) return;
     state.boost = true;
     applyAll();
-    toast('warning', `检测到掉帧（${state.fps} FPS），已临时升级极速视觉（不折叠内容）`);
+    // 自动降级不弹提示：状态已在面板徽标/提示行里显示，避免生成中反复弹窗打断
 }
 
 function disableBoost() {
     if (!state.boost) return;
     state.boost = false;
     applyAll();
-    toast('info', '帧率已恢复，已退出临时极速模式');
+    // 自动恢复同样静默，只更新徽标
 }
 
 /** ST 的 lib.js 会把 highlight.js 挂到 window.hljs；addCopyToCodeBlocks()
